@@ -25,7 +25,7 @@ jobs:
           - { lang: python, os: macos-latest, target: darwin-arm64, rust-target: aarch64-apple-darwin, ext: "" }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # --- Go ---
       - uses: actions/setup-go@v5
@@ -89,7 +89,7 @@ jobs:
              "../dist/ncell-claim-rust-tui-${{ matrix.target }}${{ matrix.ext }}"
 
       # --- Python ---
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: matrix.lang == 'python'
         with:
           python-version: "3.12"
@@ -115,7 +115,7 @@ jobs:
       - name: List binaries
         shell: bash
         run: ls -la dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.lang }}-${{ matrix.target }}
           path: dist/*
@@ -124,8 +124,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -136,7 +136,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "${GITHUB_REF_NAME}" \
-            --notes "Claim-only Ncell free 100MB tools: Rust/Go/Python x native GUI/TUI. Linux first, then Windows, then macOS. Native windows, no browser. Unsigned binaries: Windows SmartScreen and macOS Gatekeeper may warn. Verify SHA256SUMS. Warning: logging in logs your phone app out (one session per number)."
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "${GITHUB_REF_NAME}" \
+              --notes "Claim-only Ncell free 100MB tools: Rust/Go/Python x native GUI/TUI. Linux first, then Windows, then macOS. Native windows, no browser. Unsigned binaries: Windows SmartScreen and macOS Gatekeeper may warn. Verify SHA256SUMS. Warning: logging in logs your phone app out (one session per number)."
+          fi
 
