@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+      - name: Install Gio Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libx11-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libffi-dev libxcursor-dev libvulkan-dev pkg-config
+      - name: Vet and test
+        working-directory: go
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Build GUI (Linux, Windows) and TUI (all)
+        working-directory: go
+        run: |
+          go build -trimpath -ldflags="-s -w" -o /tmp/go-gui-linux ./gui
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags="-s -w -H=windowsgui" -o /tmp/go-gui.exe ./gui
+          for target in "linux amd64" "windows amd64" "darwin arm64" "darwin amd64"; do
+            set -- $target
+            ext=""; [ "$1" = windows ] && ext=".exe"
+            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" -o /tmp/go-tui-$1-$2$ext ./tui
+          done
+          /tmp/go-gui-linux --self-test
+          /tmp/go-tui-linux-amd64 --self-test
+      # macOS Go GUI needs cgo/Cocoa: built on the macos release runner.
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install egui/tray Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgl1-mesa-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
+      - name: Test and build
+        working-directory: rust
+        run: |
+          cargo test --workspace
+          cargo build --workspace --release
+          ./target/release/ncell-claim-gui --self-test
+          ./target/release/ncell-claim-tui --self-test
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests and self-tests
+        run: |
+          python3 -m unittest discover -s python/tests -v
+          python3 python/gui/ncell_claim_gui.py --self-test
+          python3 python/tui/ncell_claim_tui.py --self-test
+      - name: Build PyInstaller binaries and self-test them
+        run: |
+          python3 -m pip install pyinstaller
+          python3 python/build-binaries.py /tmp/python-binaries
+          /tmp/python-binaries/python-gui --self-test
+          /tmp/python-binaries/python-tui --self-test

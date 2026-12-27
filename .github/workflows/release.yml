@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-amd64
+            rust-target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: windows-latest
+            target: windows-amd64
+            rust-target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - os: macos-latest
+            target: darwin-arm64
+            rust-target: aarch64-apple-darwin
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux GUI build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libx11-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libxkbcommon-dev libgles2-mesa-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libffi-dev libxcursor-dev \
+            libvulkan-dev libxcb1-dev pkg-config python3-tk
+      - name: Build Go GUI/TUI
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd go
+          if [ "${{ matrix.target }}" = "windows-amd64" ]; then
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" \
+              -o ../dist/ncell-claim-go-gui-${{ matrix.target }}.exe ./gui
+          elif [ "${{ matrix.target }}" = "darwin-arm64" ]; then
+            # Gio macOS GUI needs cgo/Cocoa; macos runner provides it.
+            CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" \
+              -o ../dist/ncell-claim-go-gui-${{ matrix.target }} ./gui
+          else
+            go build -trimpath -ldflags="-s -w" \
+              -o ../dist/ncell-claim-go-gui-${{ matrix.target }} ./gui
+          fi
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+            -o ../dist/ncell-claim-go-tui-${{ matrix.target }}${{ matrix.ext }} ./tui
+      - name: Build Rust GUI/TUI
+        shell: bash
+        run: |
+          cd rust
+          cargo build --workspace --release --target ${{ matrix.rust-target }}
+          cp "target/${{ matrix.rust-target }}/release/ncell-claim-gui${{ matrix.ext }}" \
+             "../dist/ncell-claim-rust-gui-${{ matrix.target }}${{ matrix.ext }}"
+          cp "target/${{ matrix.rust-target }}/release/ncell-claim-tui${{ matrix.ext }}" \
+             "../dist/ncell-claim-rust-tui-${{ matrix.target }}${{ matrix.ext }}"
+      - name: Build Python GUI/TUI binaries (PyInstaller)
+        shell: bash
+        run: |
+          python3 -m pip install pyinstaller
+          python3 python/build-binaries.py dist-python
+          cp "dist-python/python-gui${{ matrix.ext }}" \
+             "dist/ncell-claim-python-gui-${{ matrix.target }}${{ matrix.ext }}"
+          cp "dist-python/python-tui${{ matrix.ext }}" \
+             "dist/ncell-claim-python-tui-${{ matrix.target }}${{ matrix.ext }}"
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Claim-only Ncell free 100MB tools: Rust/Go/Python x native GUI/TUI. Linux first, then Windows, then macOS. Native windows, no browser. Unsigned binaries: Windows SmartScreen and macOS Gatekeeper may warn. Verify SHA256SUMS. Warning: logging in logs your phone app out (one session per number)."

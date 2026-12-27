@@ -1,0 +1,27 @@
+[package]
+name = "ncell-claim-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Native-window GUI for the claim-only Ncell daily free 100MB tool"
+license = "MIT"
+
+[[bin]]
+name = "ncell-claim-gui"
+path = "src/main.rs"
+
+[dependencies]
+ncell-claim-core = { path = "../core" }
+serde_json.workspace = true
+# Native window: no browser, no local HTTP server, no bound port.
+# eframe/egui with the glow (OpenGL) backend only, no wgpu (size).
+# default_fonts = bundled Latin font; system_fonts = load a system
+# font on demand for glyphs it lacks (Devanagari for नेपाली).
+# clipboard = paste OTP/number from other apps. x11+wayland so the
+# Linux binary runs on both display servers (no-ops elsewhere).
+# Pinned exactly; Cargo.lock pins the transitive tree.
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "x11", "wayland"] }
+# System tray for "keep running in background": native tray on
+# Windows/macOS; on Linux the ksni (StatusNotifierItem over D-Bus)
+# backend, pure Rust, so no GTK/AppIndicator system libraries.
+# The libappindicator default feature is deliberately off.
+tray-icon = { version = "=0.29.0", default-features = false, features = ["ksni"] }

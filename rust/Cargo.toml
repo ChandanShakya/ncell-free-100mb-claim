@@ -1,0 +1,13 @@
+[workspace]
+members = ["core", "gui", "tui"]
+resolver = "2"
+
+[workspace.dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

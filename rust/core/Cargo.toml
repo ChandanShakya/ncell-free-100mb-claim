@@ -1,0 +1,18 @@
+[package]
+name = "ncell-claim-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared core for the claim-only Ncell daily free 100MB tool (Rust GUI + TUI)"
+license = "MIT"
+
+[dependencies]
+serde_json.workspace = true
+
+# HTTPS: rustls (pure Rust, bundled webpki roots) on Linux/macOS.
+# On Windows use Schannel via native-tls instead, so the windows-latest
+# workflow build needs no ring/NASM toolchain. Same ureq API either way.
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
