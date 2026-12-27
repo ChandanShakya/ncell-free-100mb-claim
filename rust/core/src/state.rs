@@ -94,9 +94,11 @@ pub fn default_state_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("ncell-free-100mb").join("state.json");
-        }
+        let base = match std::env::var("APPDATA") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => home_dir().join("AppData").join("Roaming"),
+        };
+        return base.join("ncell-free-100mb").join("state.json");
     }
     #[cfg(target_os = "macos")]
     {
