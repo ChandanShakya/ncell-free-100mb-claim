@@ -23,6 +23,10 @@ jobs:
           - { lang: python, os: ubuntu-latest, target: linux-amd64, rust-target: x86_64-unknown-linux-gnu, ext: "" }
           - { lang: python, os: windows-latest, target: windows-amd64, rust-target: x86_64-pc-windows-msvc, ext: ".exe" }
           - { lang: python, os: macos-latest, target: darwin-arm64, rust-target: aarch64-apple-darwin, ext: "" }
+          # Blood: EXPERIMENTAL (early pre-alpha). Linux/macOS only;
+          # no Windows build (Blood Windows support is experimental).
+          - { lang: blood, os: ubuntu-latest, target: linux-amd64, rust-target: "", ext: "" }
+          - { lang: blood, os: macos-latest, target: darwin-arm64, rust-target: "", ext: "" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -112,6 +116,52 @@ jobs:
           cp "dist-python/python-tui${{ matrix.ext }}" \
              "dist/ncell-claim-python-tui-${{ matrix.target }}${{ matrix.ext }}"
 
+      # --- Blood (EXPERIMENTAL) ---
+      - name: Cache Blood toolchain
+        if: matrix.lang == 'blood'
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-0.0.25
+      - name: Install Blood (official installer)
+        if: matrix.lang == 'blood'
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood UI Linux build deps + wgpu-native v29
+        if: matrix.lang == 'blood' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxcb1-dev libxcb-randr0-dev \
+            libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            clang-19 || sudo apt-get install -y clang
+          curl -fsSL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q wgpu.zip -d wgpu-native
+          sudo cp -r wgpu-native/include/* /usr/local/include/
+          sudo cp wgpu-native/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+      - name: Build Blood GUI/TUI (EXPERIMENTAL)
+        if: matrix.lang == 'blood'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd blood
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            export BLOOD_CC="$(command -v clang-19 || command -v clang)"
+          fi
+          blood check
+          blood test
+          blood build claim.tui.main -o ../dist/ncell-claim-blood-tui-${{ matrix.target }}
+          blood build claim.gui.main -o ../dist/ncell-claim-blood-gui-${{ matrix.target }}
+          ../dist/ncell-claim-blood-tui-${{ matrix.target }} --self-test
+          ../dist/ncell-claim-blood-gui-${{ matrix.target }} --self-test
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ldd ../dist/ncell-claim-blood-gui-${{ matrix.target }} | grep wgpu
+          fi
+
       - name: List binaries
         shell: bash
         run: ls -la dist
@@ -141,6 +191,5 @@ jobs:
           else
             gh release create "${GITHUB_REF_NAME}" dist/* \
               --title "${GITHUB_REF_NAME}" \
-              --notes "Claim-only Ncell free 100MB tools: Rust/Go/Python x native GUI/TUI. Linux first, then Windows, then macOS. Native windows, no browser. Unsigned binaries: Windows SmartScreen and macOS Gatekeeper may warn. Verify SHA256SUMS. Warning: logging in logs your phone app out (one session per number)."
+              --notes "Claim-only Ncell free 100MB tools: Rust/Go/Python x native GUI/TUI, plus EXPERIMENTAL Blood GUI/TUI (early pre-alpha language; Linux/macOS only, needs system curl; Linux GUI needs wgpu-native v29 in /usr/local). Linux first, then Windows, then macOS. Native windows, no browser. Unsigned binaries: Windows SmartScreen and macOS Gatekeeper may warn. Verify SHA256SUMS. Warning: logging in logs your phone app out (one session per number)."
           fi
-

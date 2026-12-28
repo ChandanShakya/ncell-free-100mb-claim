@@ -60,6 +60,15 @@ jobs:
           ./target/release/ncell-claim-gui --self-test
           ./target/release/ncell-claim-tui --self-test
 
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Windows build
+        working-directory: rust
+        run: cargo check --workspace --all-targets
+
   python:
     runs-on: ubuntu-latest
     steps:
@@ -78,3 +87,56 @@ jobs:
           python3 python/build-binaries.py /tmp/python-binaries
           /tmp/python-binaries/python-gui --self-test
           /tmp/python-binaries/python-tui --self-test
+
+  # Blood is early pre-alpha; this job is EXPERIMENTAL like the version.
+  blood:
+    name: blood (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache Blood toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-0.0.25
+      - name: Install Blood (official installer)
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood UI Linux build deps + wgpu-native v29
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxcb1-dev libxcb-randr0-dev \
+            libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            clang-19 || sudo apt-get install -y clang
+          curl -fsSL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q wgpu.zip -d wgpu-native
+          sudo cp -r wgpu-native/include/* /usr/local/include/
+          sudo cp wgpu-native/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+      - name: Check, test, build GUI/TUI, self-test
+        working-directory: blood
+        run: |
+          blood --version
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            export BLOOD_CC="$(command -v clang-19 || command -v clang)"
+          fi
+          blood check
+          blood test
+          blood build claim.tui.main -o /tmp/ncell-claim-blood-tui
+          blood build claim.gui.main -o /tmp/ncell-claim-blood-gui
+          /tmp/ncell-claim-blood-tui --self-test
+          /tmp/ncell-claim-blood-gui --self-test
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Without wgpu in /usr/local the GUI builds but exits 2 at
+            # startup; assert the renderer is really linked.
+            ldd /tmp/ncell-claim-blood-gui | grep wgpu
+          fi
