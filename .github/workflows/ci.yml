@@ -141,3 +141,48 @@ jobs:
             # startup; assert the renderer is really linked.
             ldd /tmp/ncell-claim-blood-gui | grep wgpu
           fi
+
+  # Blood Windows is EXPERIMENTAL upstream (windows-x64 target).
+  blood-windows:
+    name: blood (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood 0.0.25 (Windows, EXPERIMENTAL)
+        shell: pwsh
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v0.0.25"
+          Invoke-WebRequest "$base/blood-0.0.25-windows-x86_64.zip" -OutFile blood.zip
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1" -OutFile install.ps1
+          $root = Join-Path $env:RUNNER_TEMP "blood"
+          ./install.ps1 -ArchivePath ./blood.zip -ChecksumsPath ./SHA256SUMS.txt -InstallRoot $root -NoPathUpdate
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$root\bin\blood.exe" --version
+      # Blood ui on Windows needs Clang 18+ (-std=c23) and lld-link.
+      - name: Install LLVM (Clang 18+)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            choco install llvm -y --no-progress
+          }
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\Program Files\LLVM\bin\clang.exe" --version
+          & "C:\Program Files\LLVM\bin\lld-link.exe" --version
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Check, test, build GUI/TUI, self-test
+        shell: pwsh
+        working-directory: blood
+        env:
+          BLOOD_CC: C:\Program Files\LLVM\bin\clang.exe
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+          blood build claim.tui.main -o "$env:RUNNER_TEMP\ncell-claim-blood-tui.exe"
+          blood build claim.gui.main -o "$env:RUNNER_TEMP\ncell-claim-blood-gui.exe"
+          & "$env:RUNNER_TEMP\ncell-claim-blood-tui.exe" --self-test
+          & "$env:RUNNER_TEMP\ncell-claim-blood-gui.exe" --self-test
