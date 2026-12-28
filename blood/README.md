@@ -66,12 +66,9 @@ Install Blood (Linux x86-64 / macOS 15+ Apple Silicon), then:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
-blood check && blood test
-blood build claim.tui.main -o ncell-claim-blood-tui
-blood build claim.gui.main -o ncell-claim-blood-gui   # Linux: wgpu-native v29 in /usr/local
-./ncell-claim-blood-tui --self-test
-./ncell-claim-blood-gui --self-test
+scripts/build-blood.sh both dist   # from repo root; or: gui | cli [output-dir]
+./dist/ncell-claim-blood-cli --self-test
+./dist/ncell-claim-blood-gui --self-test   # Linux GUI: wgpu-native v29 in /usr/local
 ```
 
 Linux GUI build deps (Debian/Ubuntu): Clang 19+,

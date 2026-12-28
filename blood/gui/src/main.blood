@@ -430,7 +430,7 @@ pub fn main() -> u8 {
         initial.message = claim.core.ONE_SESSION_WARNING
         refresh_status(mut initial)
         ui.app.run("Ncell Free 100MB Claim [Blood EXPERIMENTAL]", 420.0, 640.0, move initial, draw,
-            fn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+            { mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg> =>
                 match move msg {
                     .Number(v) => s.number = v,
                     .Label(v) => s.label = v,

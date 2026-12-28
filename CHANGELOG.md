@@ -4,6 +4,7 @@
 - Blood GUI + TUI (⚠️ EXPERIMENTAL, early pre-alpha language): same
   claim behavior, HTTPS via system curl (audited OS TLS, not Blood's
   unaudited TLS); Linux/macOS only, GUI close quits (no background).
+  Build both with `scripts/build-blood.sh [gui|cli|both] [output-dir]`.
 - Native window GUIs (Rust egui, Go Gio, Python Tkinter) replacing the
   browser-opening local-web GUIs; minimal one-column design.
 - Close window asks Quit / Keep running in background / Cancel with a

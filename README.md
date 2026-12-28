@@ -19,13 +19,13 @@ Blood is Anomaly's early pre-alpha language — that version is
 
 | Version | Folder | GUI toolkit | Size (Linux amd64) | Best for |
 |---|---|---|---|---|
-| Rust GUI | `rust/gui` | egui (native window + tray) | 8,922,880 B | smallest GUI, tray menu |
+| Rust GUI | `rust/gui` | egui (native window + tray) | 8,922,880 B | tray menu |
 | Rust TUI | `rust/tui` | — | 1,869,192 B | terminal, smallest overall |
 | Python GUI | `python/gui` | Tkinter (native window) | 13,025,880 B binary | auditable source |
 | Python TUI | `python/tui` | — | 8,446,920 B binary | auditable, cron |
 | Go GUI | `go/gui` | Gio (native window) | 14,529,328 B | double-click |
 | Go TUI | `go/tui` | — | 7,299,335 B | terminal/cron |
-| Blood GUI ⚠️ | `blood/gui` | pkg/ui (native, GPU) | built in CI* | trying Blood |
+| Blood GUI ⚠️ | `blood/gui` | pkg/ui (native, GPU) | 1,930,272 B* | trying Blood, smallest GUI |
 | Blood TUI ⚠️ | `blood/tui` | — | 772,520 B | terminal/cron, smallest TUI |
 
 All GUIs are native windows — no browser, no local web server. Python
@@ -44,6 +44,7 @@ See [blood/README.md](blood/README.md).
 ![Rust GUI](docs/screenshots/rust-gui.png)
 ![Go GUI](docs/screenshots/go-gui.png)
 ![Python GUI](docs/screenshots/python-gui.png)
+![Blood GUI ⚠️](docs/screenshots/blood-gui.png)
 
 All versions: OTP login, strict free-pack matcher (explicit Rs. 0, exactly
 1 day, exactly 100MB; a tie claims nothing), check/claim, auto-claim watch
@@ -128,9 +129,7 @@ python3 python/build-binaries.py dist   # needs PyInstaller; per-OS build
 
 # Blood ⚠️ EXPERIMENTAL (toolchain 0.0.25; Linux GUI needs wgpu-native
 # v29 in /usr/local — see blood/README.md)
-cd blood && blood check && blood test
-blood build claim.tui.main -o ncell-claim-blood-tui
-blood build claim.gui.main -o ncell-claim-blood-gui
+scripts/build-blood.sh both dist   # or: gui | cli [output-dir]
 ```
 
 ## Offline testing
