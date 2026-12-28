@@ -129,6 +129,7 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             export BLOOD_CC="$(command -v clang-19 || command -v clang)"
           fi
+          blood pkg fetch
           blood check
           blood test
           blood build claim.tui.main -o /tmp/ncell-claim-blood-tui

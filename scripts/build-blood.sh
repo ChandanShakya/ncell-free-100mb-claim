@@ -43,6 +43,9 @@ esac
 mkdir -p "$out"
 cd "$root/blood"
 
+echo "==> blood pkg fetch"
+blood pkg fetch
+
 # Check only what we build: a whole-workspace check also loads the GUI.
 if [ "$what" = "cli" ]; then
   echo "==> blood check claim.tui.main"
