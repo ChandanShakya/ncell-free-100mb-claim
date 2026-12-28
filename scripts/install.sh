@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install ncell-free-100mb-claim (Linux / macOS).
 # Usage:
-#   ./install.sh [rust-gui|rust-tui|go-gui|go-tui|python-gui|python-tui]   # install local binary next to this script or in ./dist
+#   ./install.sh [rust-gui|rust-tui|go-gui|go-tui|python-gui|python-tui|blood-gui|blood-tui]   # install local binary next to this script or in ./dist
 #   REPO=ChandanShakya/ncell-free-100mb-claim ./install.sh go-gui   # download latest release
 # Uninstall: rm ~/.local/bin/ncell-claim-*
 set -eu

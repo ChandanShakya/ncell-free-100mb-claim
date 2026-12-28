@@ -43,3 +43,15 @@ window just hides: relaunch the binary to reopen it, or run it with
 Every version has logout (delete active account's tokens), remove
 account, and logout-all/delete-all-data (all accounts, tokens and
 state, with confirmation; claim-history deletion is asked separately).
+
+## What is the Blood version? Should I use it?
+
+[Blood](https://github.com/anomalyco/blood) is Anomaly's (OpenCode
+team's) new systems language. It is **early pre-alpha**: no backward
+compatibility before 1.0, known ownership-checker gaps, unaudited
+crypto/TLS. The Blood GUI/TUI here is **EXPERIMENTAL** — for trying
+the language. It avoids Blood's TLS by using the system `curl` for
+HTTPS. Prefer Rust/Go/Python for daily use. Linux/macOS only; the
+Linux GUI needs wgpu-native v29 in `/usr/local`, and closing it quits
+(no background watch — use the Blood TUI `--watch` headless instead).
+See `blood/README.md`.

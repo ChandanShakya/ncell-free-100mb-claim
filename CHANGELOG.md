@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Blood GUI + TUI (⚠️ EXPERIMENTAL, early pre-alpha language): same
+  claim behavior, HTTPS via system curl (audited OS TLS, not Blood's
+  unaudited TLS); Linux/macOS only, GUI close quits (no background).
 - Native window GUIs (Rust egui, Go Gio, Python Tkinter) replacing the
   browser-opening local-web GUIs; minimal one-column design.
 - Close window asks Quit / Keep running in background / Cancel with a
@@ -13,4 +16,4 @@
 - Claim-only: OTP login, strict free-pack matcher, check/claim, watch mode,
   multi-account with claim-all, local claim history, desktop notifications.
 - Shared matcher fixtures and mock Ncell API server for offline tests.
-- CI for all three languages; release workflow for Linux/Windows/macOS.
+- CI for all four languages; release workflow for Linux/Windows/macOS.

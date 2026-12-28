@@ -1,0 +1,726 @@
+namespace claim.core
+
+// Ncell self-care API client. Transport is the system `curl` binary
+// (audited TLS from the OS) instead of Blood's unaudited pkg/tls.
+// The request body and Authorization header go through 0600 temp
+// config/body files, never argv, and are deleted after each call.
+// EXPERIMENTAL Blood version; no auto-retry of a claim.
+
+pub const APP_VERSION: str = "8.4.0.0"
+
+pub fn base_url() -> str needs { std.sys.Env } {
+    let override_url = std.sys.Env.var("NCELL_CLAIM_BASE_URL") ?? ""
+    if !override_url.is_empty() { return override_url }
+    "https://sca.ncell.com.np/adl/et/telco/selfcare/ncell/api"
+}
+
+fn request_header(msisdn: str, action: str, device_id: str) -> Value
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env }
+{
+    let model = std.sys.Env.var("NCELL_DEVICE_MODEL") ?? "Android"
+    let fields: Vec<(str, Value)> = [
+        ("requestId", s(new_uuid())),
+        ("timestamp", s(utc_timestamp())),
+        ("channel", s("sca")),
+        ("deviceType", s("android")),
+        ("deviceModel", s(model)),
+        ("networkType", s("WIFI")),
+        ("clientip", s("N/A")),
+        ("action", s(action)),
+        ("msisdn", s(msisdn)),
+        ("location", s("N/A")),
+        ("primaryMsisdn", s(msisdn)),
+        ("languageCode", s("1")),
+        ("appVersion", s(APP_VERSION)),
+    ]
+    if !device_id.is_empty() { fields.push(("deviceId", s(device_id))) }
+    obj(fields)
+}
+
+struct HttpResult { status: i64, payload: Value }
+
+fn curl_config_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+fn post_raw(state_path: str, path: str, body: Value, token: str) -> HttpResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { Err }
+{
+    let dir = parent_dir(state_path).clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let stamp = random_hex(6)
+    let body_file = join_path(dir, cat(".req-body-", stamp))
+    let config_file = join_path(dir, cat(".req-config-", stamp))
+    let url = cat(base_url(), path)
+    let config = cat(cat("url = \"", curl_config_escape(url)), "\"\n")
+    config.push("request = \"POST\"\n")
+    config.push("silent\nshow-error\nmax-time = 25\n")
+    config.push("header = \"Accept: application/json\"\n")
+    config.push("header = \"Content-Type: application/json; charset=utf-8\"\n")
+    config.push("header = \"User-Agent: ncell-free-100mb-claim/1.0\"\n")
+    if !token.is_empty() {
+        config.push(cat(cat("header = \"Authorization: Bearer ", curl_config_escape(token)), "\"\n"))
+    }
+    config.push(cat(cat("data-binary = \"@", curl_config_escape(body_file)), "\"\n"))
+    config.push("write-out = \"\\n%{http_code}\"\n")
+    let wrote_body = try atomic_write(body_file, encode(body))
+    if wrote_body is .Err(e) { fail e }
+    let wrote_config = try atomic_write(config_file, config)
+    if wrote_config is .Err(e) {
+        let _ = try std.sys.Fs.remove(body_file)
+        fail e
+    }
+    let program = if std.os.windows() { "curl.exe" } else { "curl" }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, config_file)
+    std.sys.timeout(mut cmd, 30000000000)
+    let ran = try std.sys.Process.run_status(cmd)
+    let _ = try std.sys.Fs.remove(body_file)
+    let _ = try std.sys.Fs.remove(config_file)
+    let output = match ran {
+        .Ok(out) => out,
+        .Err(_) => fail err("Could not run curl (needed for HTTPS). Install curl and retry.")
+    }
+    let text = output.stdout
+    // Last line is the HTTP status from write-out.
+    let split_at: i64 = -1
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 { split_at = i.to_i64() }
+    }
+    if split_at < 0 {
+        fail err("Could not reach Ncell servers. Outcome unknown; check Active Packs before retrying.")
+    }
+    let status_text = text[split_at.to_u64() + 1..text.len()].trim()
+    let status = to_int_like(.Some(Value.Str(status_text)))
+    let payload_text = text[0..split_at.to_u64()].trim()
+    if status == 0 {
+        fail err("Could not reach Ncell servers. Outcome unknown; check Active Packs before retrying.")
+    }
+    if payload_text.is_empty() {
+        if status >= 200 && status <= 299 {
+            return HttpResult { status: status, payload: obj([]) }
+        }
+        fail api_error(status, obj([]))
+    }
+    let parsed = parse_json(payload_text) catch { Err { .. } => fail api_error(status, obj([])) }
+    if parsed is Value.Arr(_) {
+        return HttpResult { status: status, payload: obj([("items", parsed)]) }
+    }
+    if !(parsed is Value.Obj(_)) { fail api_error(status, obj([])) }
+    HttpResult { status: status, payload: parsed }
+}
+
+fn is_api_code(text: str) -> bool {
+    // [A-Z]{2,8}[0-9]{4}
+    if text.len() < 6 || text.len() > 12 { return false }
+    let digits_start = text.len() - 4
+    for i in 0..digits_start {
+        let c = text.byte(i)
+        if c < 65u8 || c > 90u8 { return false }
+    }
+    for i in digits_start..text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+pub fn api_error(status: i64, payload: Value) -> Err {
+    let header = get(payload, "responseHeader") ?? Value.Null
+    let desc = field_str(header, "responseDescDisplay")
+    let raw_code = str_field(get(header, "responseCode"))
+    let code = "HTTP$status".clone()
+    if is_api_code(desc) {
+        code = desc.clone()
+    } else if !raw_code.is_empty() && raw_code.len() <= 32 {
+        code = raw_code.clone()
+    }
+    let msg = "Ncell API error: HTTP $status, code $code"
+    if !desc.is_empty() && desc != code { msg.push(" ($desc)") }
+    // Exit code 3 = login needed for dead/expired session codes.
+    let exit_code: u8 = if code == "LGN2004" || code == "CAU2008" { 3u8 } else { 1u8 }
+    Err { msg: cat(cat(cat(msg, " ["), code), "]"), code: exit_code }
+}
+
+fn error_code_of(e: Err) -> str {
+    // api_error appends " [CODE]"; recover it for session handling.
+    let start: i64 = -1
+    for i in 0..e.msg.len() {
+        if e.msg.byte(i) == 91u8 { start = i.to_i64() }
+    }
+    if start < 0 || !e.msg.ends_with("]") { return "" }
+    e.msg[start.to_u64() + 1..e.msg.len() - 1]
+}
+
+fn post_checked(store: Store, path: str, body: Value, token: str) -> Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { Err }
+{
+    let result = post_raw(store.path, path, body, token)?
+    let header = get(result.payload, "responseHeader") ?? Value.Null
+    let code = str_field(get(header, "responseCode"))
+    if result.status < 200 || result.status > 299 || code != "200" {
+        fail api_error(result.status, result.payload)
+    }
+    result.payload
+}
+
+// --- auth ----------------------------------------------------------------
+
+fn parse_expiry_ms(raw: Option<Value>) -> i64 needs { std.sys.Clock } {
+    let number = to_float(raw)
+    if number is .Some(n) && n > 0.0 {
+        return std.time.wall_ns() / 1000000 + (n * 1000.0).to_i64()
+    }
+    0
+}
+
+fn apply_tokens(mut store: Store, idx: u64, payload: Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+    fails { Err }
+{
+    let body = Value.Null
+    for key in ["validateOTPResponse", "refreshTokenResponse", "userAuthResponse"] {
+        let candidate = get(payload, key)
+        if candidate is .Some(Value.Obj(_)) {
+            body = candidate ?? Value.Null
+            break
+        }
+    }
+    if body is Value.Null { fail err("Login response had no token block; not saving anything") }
+    let access = field_str(body, "accessToken")
+    if access.is_empty() { fail err("Login response had no access token; not saving anything") }
+    store.accounts[idx].access_token = access
+    let refresh = field_str(body, "refreshToken")
+    if !refresh.is_empty() { store.accounts[idx].refresh_token = refresh }
+    store.accounts[idx].expires_at_ms = parse_expiry_ms(get(body, "expiresIn"))
+    save_store(store)? // persist rotation before any further call
+}
+
+// Step 1 of OTP login. Caller must show ONE_SESSION_WARNING first.
+pub fn request_otp(mut store: Store, idx: u64, raw_msisdn: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let msisdn = normalize_msisdn(raw_msisdn)?
+    if store.accounts[idx].msisdn != msisdn || store.accounts[idx].device_id.is_empty() {
+        store.accounts[idx].device_id = random_hex(8)
+    }
+    store.accounts[idx].msisdn = msisdn.clone()
+    let device_id = store.accounts[idx].device_id.clone()
+    let body = obj([
+        ("generateOTPRequest", obj([
+            ("msisdn", s(msisdn)),
+            ("deviceId", s(device_id)),
+            ("action", s("LOGIN")),
+        ])),
+        ("requestHeader", request_header(msisdn, "LOGIN", device_id)),
+    ])
+    let _ = post_checked(store, "/v1.0/user/otp/generate", body, "")?
+    msisdn
+}
+
+pub fn validate_otp(mut store: Store, idx: u64, otp_raw: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let otp = otp_raw.trim()
+    if otp.len() < 4 || otp.len() > 8 { fail err("Enter a valid 6-digit OTP") }
+    for i in 0..otp.len() {
+        let c = otp.byte(i)
+        if c < 48u8 || c > 57u8 { fail err("Enter a valid 6-digit OTP") }
+    }
+    let msisdn = store.accounts[idx].msisdn.clone()
+    let device_id = store.accounts[idx].device_id.clone()
+    if msisdn.is_empty() || device_id.is_empty() {
+        fail err_code("Request an OTP first.", 3u8)
+    }
+    let body = obj([
+        ("validateOTPRequest", obj([
+            ("msisdn", s(msisdn)),
+            ("deviceId", s(device_id)),
+            ("otpDetail", obj([("action", s("LOGIN")), ("otp", s(otp))])),
+        ])),
+        ("requestHeader", request_header(msisdn, "LOGIN", device_id)),
+    ])
+    let payload = post_checked(store, "/v1.0/user/otp/validate", body, "")?
+    store.accounts[idx].last_claim_date = ""
+    store.accounts[idx].last_claim_code = ""
+    apply_tokens(mut store, idx, payload)?
+    msisdn
+}
+
+pub fn logout_account(mut store: Store, idx: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Err }
+{
+    store.accounts[idx].access_token = ""
+    store.accounts[idx].refresh_token = ""
+    store.accounts[idx].expires_at_ms = 0
+    save_store(store)?
+}
+
+// Full logout: delete every account/token/state. History kept unless
+// include_history (callers confirm separately). Returns count removed.
+pub fn logout_all(mut store: Store, include_history: bool) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Err }
+{
+    let count = store.accounts.len()
+    store.accounts = []
+    store.active_msisdn = ""
+    save_store(store)?
+    if include_history { delete_history(store.path) }
+    count
+}
+
+fn refresh(mut store: Store, idx: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let refresh_token = store.accounts[idx].refresh_token
+    if refresh_token.is_empty() {
+        fail err_code("Session expired and no refresh token saved. Re-run with --login.", 3u8)
+    }
+    let msisdn = store.accounts[idx].msisdn.clone()
+    let device_id = store.accounts[idx].device_id.clone()
+    let body = obj([
+        ("refreshTokenRequest", obj([("refreshToken", s(refresh_token))])),
+        // The app really sends LOGOUT_ACTION here; keep parity with the fork.
+        ("requestHeader", request_header(msisdn, "LOGOUT_ACTION", device_id)),
+    ])
+    let payload = post_checked(store, "/v1.0/user/refresh/token", body, "") catch {
+        Err { .. } => fail err_code("Session is dead. Re-run with --login to do a fresh OTP login.", 3u8)
+    }
+    apply_tokens(mut store, idx, payload)?
+}
+
+fn is_expired(account: Account) -> bool needs { std.sys.Clock } {
+    account.expires_at_ms > 0 && std.time.wall_ns() / 1000000 + 30000 >= account.expires_at_ms
+}
+
+// --- catalog -------------------------------------------------------------
+
+fn best_offers(store: Store, idx: u64) -> Vec<Value>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let account = store.accounts[idx]
+    let body = obj([
+        ("queryCampingDto", obj([
+            ("campaignStatus", s("")),
+            ("campaignType", s("NA")),
+            ("channel", s("sca")),
+            ("msisdn", s(account.msisdn)),
+            ("sortCriteria", s("price")),
+            ("isDescending", Value.Bool(false)),
+        ])),
+        ("requestHeader", request_header(account.msisdn, "CAMPAIGN", account.device_id)),
+    ])
+    let payload = post_checked(store, "/v1.0/campaignmgt/campaigns/query/v2", body, account.access_token)?
+    let offers = get(payload, "subscriberEligibleCampaigns")
+    if offers is .Some(Value.Arr(items)) { return items }
+    fail err("Best Offers response had no subscriberEligibleCampaigns list")
+}
+
+fn query_categories(store: Store, idx: u64) -> Vec<Value>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let account = store.accounts[idx]
+    let body = obj([
+        ("requestHeader", request_header(account.msisdn, "SHOP", account.device_id)),
+        ("roaming", Value.Bool(false)),
+    ])
+    let payload = post_checked(store, "/v1.0/query/category", body, account.access_token)?
+    let categories = get(payload, "categoryList")
+    if categories is .Some(Value.Arr(items)) { return items }
+    fail err("Category response had no categoryList")
+}
+
+fn category_plans(store: Store, idx: u64, category_id: i64) -> Vec<Value>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let account = store.accounts[idx]
+    let body = obj([
+        ("languageCode", s("1")),
+        ("keyword", s("")),
+        ("pageableDto", obj([("pageNumber", Value.Num(0.0)), ("pageSize", Value.Num(100.0))])),
+        ("sortby", obj([("name", s("price")), ("isDescending", Value.Bool(false))])),
+        ("categoryId", Value.Num(category_id.to_f64())),
+        ("msisdn", s(account.msisdn)),
+        ("requestHeader", request_header(account.msisdn, "SHOP", account.device_id)),
+    ])
+    let payload = post_checked(store, "/v1.0/product/category-plans", body, account.access_token)?
+    let plans = get(payload, "availablePackages")
+    if plans is .Some(Value.Arr(items)) { return items }
+    []
+}
+
+fn normalize_best_offer(campaign: Value, code_ids: Vec<(str, str)>) -> Value {
+    let sub_code = ""
+    let actions = get(campaign, "actions") ?? Value.Null
+    let params = get(actions, "params")
+    if params is .Some(Value.Arr(items)) {
+        for param in items {
+            if field_str(param, "name") == "optin_store_r_id" {
+                sub_code = field_str(param, "value")
+                break
+            }
+        }
+        if sub_code.is_empty() && items.len() > 0 {
+            sub_code = field_str(items[0].clone(), "value")
+        }
+    }
+    if sub_code.is_empty() { sub_code = field_str(campaign, "subscriptionCode") }
+    let offer_id = field_str(campaign, "offerId").clone()
+    for (code, id) in code_ids {
+        if code == sub_code { offer_id = id.clone() }
+    }
+    let raw_price = get(campaign, "price")
+    let price = match raw_price {
+        .Some(Value.Num(n)) => {
+            // Python formats numeric campaign price with 2 decimals.
+            if n == 0.0 { "0.00" } else { num_text(n) }
+        }
+        _ => str_field(raw_price)
+    }
+    let validity = field_str(campaign, "resourceValidity")
+    if validity.is_empty() {
+        let v = field_str(campaign, "validity")
+        let u = field_str(campaign, "validityUom")
+        validity = "$v $u".trim()
+    }
+    let name = field_str(campaign, "offerName")
+    if name.is_empty() { name = field_str(campaign, "campaignName") }
+    let desc = field_str(campaign, "description")
+    if desc.is_empty() { desc = field_str(campaign, "subscriberOfferMessage") }
+    let fields: Vec<(str, Value)> = [
+        ("id", s(offer_id)),
+        ("ncellName", s(name)),
+        ("categoryName", s("Best Offer")),
+        ("displayInfo", obj([
+            ("displayName", s(name)),
+            ("description", s(desc)),
+            ("offerName", s("Best Offer")),
+        ])),
+        ("productOfferingPrice", obj([("price", s(price)), ("priceUom", s("NPR"))])),
+        ("techInfo", obj([
+            ("subscriptionCode", s(sub_code)),
+            ("validity", s(validity)),
+            ("validityUom", s("")),
+        ])),
+    ]
+    let end_date = field_str(campaign, "campaignEndDate")
+    if !end_date.is_empty() { fields.push(("campaignEndDate", s(end_date))) }
+    let daily_limit = to_int_like(get(campaign, "dailyLimit"))
+    if daily_limit > 0 { fields.push(("dailyLimit", Value.Num(daily_limit.to_f64()))) }
+    obj(fields)
+}
+
+fn fetch_all_plans(store: Store, idx: u64) -> Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let categories = query_categories(store, idx)?
+    let target_ids: Vec<i64> = []
+    let target_tags: Vec<i64> = []
+    let target_names: Vec<str> = []
+    for cat in categories {
+        if !(cat is Value.Obj(_)) { continue }
+        let name = field_str(cat, "name")
+        if name != "GSM_DATA" && name != "GSM_VOICE" && name != "GSM_SMS" { continue }
+        let cat_id = to_int_like(get(cat, "id"))
+        if cat_id == 0 { continue }
+        let seen = false
+        for id in target_ids {
+            if id == cat_id { seen = true }
+        }
+        if seen { continue }
+        let display = field_str(cat, "displayName")
+        if display.is_empty() { display = name }
+        let tag_id = cat_id
+        let tags = get(cat, "tags")
+        if tags is .Some(Value.Arr(items)) {
+            for tag in items {
+                if lower(field_str(tag, "name")) == "all packs" {
+                    let parsed = to_int_like(get(tag, "id"))
+                    if parsed != 0 { tag_id = parsed }
+                    break
+                }
+            }
+        }
+        target_ids.push(cat_id)
+        target_tags.push(tag_id)
+        target_names.push(display)
+    }
+    // Best Offers are optional, like in the app.
+    let raw_best = best_offers(store, idx) catch { Err { .. } => [] }
+    let merged: Vec<Value> = []
+    let seen_ids: Vec<str> = []
+    let code_ids: Vec<(str, str)> = []
+    for t in 0..target_ids.len() {
+        let plans = category_plans(store, idx, target_ids[t])?
+        for pkg in plans {
+            if !(pkg is Value.Obj(_)) { continue }
+            let id_str = field_str(pkg, "id")
+            if !id_str.is_empty() {
+                let dup = false
+                for seen in seen_ids {
+                    if seen == id_str { dup = true }
+                }
+                if dup { continue }
+                seen_ids.push(id_str.clone())
+            }
+            let code = subscription_code(pkg.clone())
+            if !code.is_empty() && !id_str.is_empty() {
+                code_ids.push((code.clone(), id_str.clone()))
+            }
+            // Rewrite categoryId/categoryName like the reference.
+            let fields: Vec<(str, Value)> = []
+            if pkg is Value.Obj(existing) {
+                for (k, v) in existing {
+                    if k != "categoryId" && k != "categoryName" {
+                        fields.push((k.clone(), v.clone()))
+                    }
+                }
+            }
+            fields.push(("categoryId", Value.Num(target_tags[t].to_f64())))
+            fields.push(("categoryName", s(target_names[t])))
+            merged.push(obj(fields))
+        }
+    }
+    let normalized: Vec<Value> = []
+    for campaign in raw_best {
+        if campaign is Value.Obj(_) {
+            normalized.push(normalize_best_offer(campaign, code_ids))
+        }
+    }
+    obj([
+        ("bestOffers", Value.Arr(move normalized)),
+        ("availablePackages", Value.Arr(move merged)),
+    ])
+}
+
+// --- subscribe -----------------------------------------------------------
+
+pub fn subscribe_body(account: Account, pack: Value) -> Value
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { Err }
+{
+    let code = subscription_code(pack)
+    let display = get(pack, "displayInfo") ?? Value.Null
+    let name = field_str(pack, "ncellName")
+    if name.is_empty() { name = field_str(pack, "productName") }
+    if name.is_empty() { name = field_str(display, "displayName") }
+    let (present, price_raw) = explicit_price(pack)
+    let price = if present { str_field(price_raw) } else { "" }
+    if code.is_empty() || name.is_empty() || price.is_empty() {
+        fail err("Matched pack is missing subscription code, name, or price; not claiming")
+    }
+    let price_num = to_float(.Some(Value.Str(price.clone())))
+    if price_num is .None || (price_num ?? 1.0) != 0.0 {
+        let price_text = price.clone()
+        fail err("Matched pack price is '$price_text', not Rs. 0; not claiming")
+    }
+    obj([
+        ("productSubscriptionSummaryRequest", obj([
+            ("deviceId", s(account.device_id)),
+            ("msisdn", s(account.msisdn)),
+            ("subscriptionCode", s(code.clone())),
+            ("productName", s(name.clone())),
+            ("productPrice", s(price.clone())),
+            ("ncellProductName", s(name.clone())),
+            ("medium", s("APP")),
+            ("linkId", s("0000000000000000")),
+            ("termCode", Value.Num(0.0)),
+            ("useCoupon", Value.Bool(false)),
+            ("deeplinkClickId", s("")),
+        ])),
+        ("requestHeader", request_header(account.msisdn, "SUBSCRIBE", account.device_id)),
+    ])
+}
+
+fn subscribe(store: Store, idx: u64, pack: Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let account = store.accounts[idx]
+    let body = subscribe_body(account, pack)?
+    let result = post_raw(store.path, "/v1.0/billingmgt/product/subscribe", body, account.access_token)?
+    let header = get(result.payload, "responseHeader") ?? Value.Null
+    let desc = field_str(header, "responseDescDisplay")
+    let summary = get(result.payload, "productSubscriptionSummaryResponse") ?? Value.Null
+    let status_text = lower(field_str(summary, "status"))
+    if result.status >= 200 && result.status <= 299 && (desc == "BIL1000" || status_text == "success") {
+        return
+    }
+    fail api_error(result.status, result.payload)
+}
+
+// --- orchestration -------------------------------------------------------
+
+pub struct ClaimResult { status: str, message: str, pack: str }
+
+fn is_session_dead(e: Err) -> bool {
+    let code = error_code_of(e)
+    code == "LGN2004" || code == "CAU2008"
+}
+
+fn needs_refresh(e: Err) -> bool {
+    let code = error_code_of(e)
+    code == "LGN2001" || code == "LGN2002" || code == "IMG5001" || code == "HTTP401"
+}
+
+// One catalog fetch, at most one subscribe POST (plus single
+// refresh-and-retry on an expired-token 401). Never auto-retried.
+pub fn check_and_claim(mut store: Store, idx: u64, dry_run: bool, force: bool, notify_result: bool) -> ClaimResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    let account = store.accounts[idx]
+    if !logged_in(account) {
+        fail err_code("No saved login for this account. Log in with OTP first.", 3u8)
+    }
+    let today = nepal_today()
+    if !dry_run && !force && account.last_claim_date == today {
+        append_history(store.path, account, "already_claimed", "")
+        let name = display_name(account)
+        return ClaimResult {
+            status: "already_claimed",
+            message: "Already claimed today ($today) for $name.",
+            pack: "",
+        }
+    }
+    let attempted = try claim_once(mut store, idx, dry_run, today)
+    match attempted {
+        .Ok(result) => {
+            if result.status == "claimed" && notify_result {
+                notify("Ncell free 100MB claimed", cat(cat(result.pack, " for "), display_name(store.accounts[idx])))
+            }
+            result
+        }
+        .Err(e) => {
+            append_history(store.path, store.accounts[idx], cat("error: ", e.msg), "")
+            if notify_result {
+                notify("Ncell free 100MB claim failed", cat(cat(display_name(store.accounts[idx]), ": "), e.msg))
+            }
+            fail e
+        }
+    }
+}
+
+fn claim_once(mut store: Store, idx: u64, dry_run: bool, today: str) -> ClaimResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+    fails { Err }
+{
+    if is_expired(store.accounts[idx]) { refresh(mut store, idx)? }
+    let fetched = try fetch_all_plans(store, idx)
+    let plans = match fetched {
+        .Ok(p) => p,
+        .Err(e) => {
+            if is_session_dead(e) {
+                fail err_code("Session is dead. Re-run with --login to do a fresh OTP login.", 3u8)
+            }
+            if !needs_refresh(e) { fail e }
+            refresh(mut store, idx)?
+            fetch_all_plans(store, idx) catch {
+                Err { .. } => fail err_code("Session is dead. Re-run with --login to do a fresh OTP login.", 3u8)
+            }
+        }
+    }
+    let match_result = find_free_pack(plans)
+    if match_result.pack is .None {
+        if match_result.tied {
+            append_history(store.path, store.accounts[idx], "tied", "")
+            return ClaimResult {
+                status: "tied",
+                message: "Two different Rs. 0 / 1-day / 100MB packs tie; claiming nothing.",
+                pack: "",
+            }
+        }
+        append_history(store.path, store.accounts[idx], "not_found", "")
+        return ClaimResult {
+            status: "not_found",
+            message: "Free 100MB pack is not in the catalog right now (it usually appears later in the day).",
+            pack: "",
+        }
+    }
+    let pack = match_result.pack ?? Value.Null
+    let title = pack_title(pack)
+    if dry_run {
+        append_history(store.path, store.accounts[idx], "dry_run_match", title)
+        let described = describe_pack(pack, match_result.score)
+        return ClaimResult {
+            status: "dry_run_match",
+            message: "Dry run: matched $described; not subscribing.",
+            pack: title,
+        }
+    }
+    if free_pack_score(pack) is .None {
+        fail err("Matched pack no longer passes the Rs. 0 / 1-day / 100MB checks; not claiming")
+    }
+    let subscribed = try subscribe(store, idx, pack)
+    match subscribed {
+        .Ok(_) => {}
+        .Err(e) => {
+            if is_session_dead(e) {
+                fail err_code("Session is dead. Re-run with --login to do a fresh OTP login.", 3u8)
+            }
+            if !needs_refresh(e) { fail e }
+            refresh(mut store, idx)?
+            subscribe(store, idx, pack)?
+        }
+    }
+    store.accounts[idx].last_claim_date = today.clone()
+    store.accounts[idx].last_claim_code = subscription_code(pack)
+    save_store(store)?
+    append_history(store.path, store.accounts[idx], "claimed", title)
+    let name = display_name(store.accounts[idx])
+    ClaimResult {
+        status: "claimed",
+        message: "Claimed: $title (100MB, Rs. 0) for $name on $today.",
+        pack: title,
+    }
+}
+
+pub fn claim_all(mut store: Store, dry_run: bool, force: bool, notify_result: bool) -> Vec<ClaimResult>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    let results: Vec<ClaimResult> = []
+    for idx in 0..store.accounts.len() {
+        let attempted = try check_and_claim(mut store, idx, dry_run, force, notify_result)
+        match attempted {
+            .Ok(result) => results.push(result),
+            .Err(e) => {
+                let name = display_name(store.accounts[idx])
+                results.push(ClaimResult { status: "error", message: cat("$name: ", e.msg), pack: "" })
+            }
+        }
+    }
+    results
+}
+
+pub fn all_claimed_today(store: Store) -> bool needs { std.sys.Clock } {
+    let today = nepal_today()
+    let any_logged_in = false
+    for account in store.accounts {
+        if logged_in(account) {
+            any_logged_in = true
+            if account.last_claim_date != today { return false }
+        }
+    }
+    any_logged_in
+}
+
+// One watch pass. Returns true when every logged-in account claimed today.
+pub fn watch_cycle(mut store: Store, dry_run: bool, force: bool) -> (bool, Vec<ClaimResult>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    if all_claimed_today(store) { return (true, []) }
+    let results = claim_all(mut store, dry_run, force, true)
+    (all_claimed_today(store), results)
+}

@@ -1,0 +1,507 @@
+namespace claim.tui
+
+// Terminal UI for the Ncell daily free 100MB claim tool (claim-only).
+// EXPERIMENTAL Blood version (Blood is early pre-alpha; TLS via system
+// curl). Line-based menu, same keys as the Python TUI fallback.
+//
+// WARNING: Ncell allows one session per number; OTP login here logs your
+// phone app out. Unofficial; not affiliated with Ncell.
+//
+// Non-interactive use (cron): when stdin is not a TTY, or with --watch,
+// it runs headless: check/claim once (or every 30 min with --watch until
+// claimed today) for all accounts. Exit codes: 0 claimed/already/dry-run
+// match, 2 pack not found or tied, 3 login needed, 1 other error.
+
+struct Options {
+    dry_run: bool = false,
+    login: bool = false,
+    force: bool = false,
+    watch: bool = false,
+    self_test: bool = false,
+    state: str = "",
+}
+
+fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(claim.core.cat(text, "\n")))
+}
+
+fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+struct Reader { lines: std.io.StdinLineReader }
+
+fn ask(mut reader: Reader, prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(prompt))
+    reader.lines.next_line() catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.io.TooLong { .. } => .None
+    }
+}
+
+fn ask_secret(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } {
+    // OTP must not echo to the screen.
+    let bytes = std.sys.Tty.prompt_no_echo(prompt, 64) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => "" }
+    print_line("")
+    text.trim()
+}
+
+fn status_lines(store: claim.core.Store, dry_run: bool) -> Vec<str> needs { std.sys.Clock } {
+    let today = claim.core.nepal_today()
+    let head = "Ncell Daily Free 100MB Claim [Blood EXPERIMENTAL]  ($today Nepal)"
+    if dry_run { head.push("  [DRY RUN]") }
+    let lines: Vec<str> = [head]
+    if store.accounts.len() == 0 {
+        lines.push("No account yet. Press l to log in with OTP.")
+    }
+    for account in store.accounts {
+        let marker = if account.msisdn == store.active_msisdn { "*" } else { " " }
+        let name = claim.core.display_name(account)
+        let login_state = if claim.core.logged_in(account) { "logged in" } else { "not logged in" }
+        let claim_state = if claim.core.claimed_today(account) { "claimed today" } else { "not claimed today" }
+        lines.push("$marker $name  $login_state  $claim_state")
+    }
+    lines
+}
+
+fn with_lock(state_path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    let dir = claim.core.parent_dir(state_path).clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    std.sys.Fs.try_lock_path(state_path) catch { std.sys.IoError { .. } => .None }
+}
+
+fn release(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(held) => std.sys.Fs.Lock.release(move held),
+        .None => {}
+    }
+}
+
+fn release_held(move held: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move held)
+}
+
+fn do_login(mut reader: Reader, state_path: str) -> Result<(), claim.core.Err>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+{
+    print_line(claim.core.ONE_SESSION_WARNING)
+    let loaded = try claim.core.load_store(state_path)
+    let store = match loaded {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e)
+    }
+    let active = claim.core.active_index(store)
+    let default_number = if active >= 0 { store.accounts[active.to_u64()].msisdn } else { "" }
+    let prompt = if default_number.is_empty() {
+        "Ncell number: "
+    } else {
+        "Ncell number [$default_number]: "
+    }
+    let entered = (ask(mut reader, prompt) ?? "").trim()
+    let raw = if entered.is_empty() { default_number } else { entered }
+    let normalized = try claim.core.normalize_msisdn(raw)
+    let msisdn = match normalized {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e)
+    }
+    let existing = claim.core.find_account(store, msisdn)
+    let label = if existing >= 0 {
+        store.accounts[existing.to_u64()].label
+    } else {
+        let text = (ask(mut reader, "Label (optional, e.g. Mom): ") ?? "").trim()
+        if text.len() > 40 { text[0..40].clone() } else { text.clone() }
+    }
+    let idx = claim.core.ensure_account(mut store, msisdn, label)
+    let held = match move with_lock(state_path) {
+        .Some(h) => h,
+        .None => return .Err(claim.core.err("Another claim run is already in progress"))
+    }
+    let requested = try claim.core.request_otp(mut store, idx, msisdn)
+    match requested {
+        .Ok(_) => {
+            let saved = try claim.core.save_store(store)
+            release_held(move held)
+            if saved is .Err(e) { return .Err(e) }
+        }
+        .Err(e) => {
+            release_held(move held)
+            return .Err(e)
+        }
+    }
+    let masked = claim.core.mask_msisdn(msisdn)
+    let otp = ask_secret("OTP sent to $masked: ")
+    let loaded2 = try claim.core.load_store(state_path)
+    let store2 = match loaded2 {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e)
+    }
+    let idx2 = claim.core.find_account(store2, msisdn)
+    if idx2 < 0 { return .Err(claim.core.err("Account vanished during login")) }
+    let held2 = match move with_lock(state_path) {
+        .Some(h) => h,
+        .None => return .Err(claim.core.err("Another claim run is already in progress"))
+    }
+    let validated = try claim.core.validate_otp(mut store2, idx2.to_u64(), otp)
+    match validated {
+        .Ok(_) => {
+            store2.active_msisdn = msisdn.clone()
+            let saved = try claim.core.save_store(store2)
+            release_held(move held2)
+            if saved is .Err(e) { return .Err(e) }
+            print_line(claim.core.cat(claim.core.cat("Logged in as ", claim.core.display_name(store2.accounts[idx2.to_u64()])), "."))
+            .Ok(())
+        }
+        .Err(e) => {
+            release_held(move held2)
+            .Err(e)
+        }
+    }
+}
+
+fn run_claim(state_path: str, dry_run: bool, force: bool, all: bool) -> Result<Vec<claim.core.ClaimResult>, claim.core.Err>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    let held = match move with_lock(state_path) {
+        .Some(h) => h,
+        .None => return .Err(claim.core.err("Another claim run is already in progress"))
+    }
+    let loaded = try claim.core.load_store(state_path)
+    let store = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            release_held(move held)
+            return .Err(e)
+        }
+    }
+    if store.accounts.len() == 0 {
+        release_held(move held)
+        return .Err(claim.core.err_code("No saved login. Run once interactively to do the OTP login.", 3u8))
+    }
+    if all {
+        let results = claim.core.claim_all(mut store, dry_run, force, !dry_run)
+        release_held(move held)
+        return .Ok(results)
+    }
+    let idx = claim.core.active_index(store)
+    let attempted = try claim.core.check_and_claim(mut store, idx.to_u64(), dry_run, force, !dry_run)
+    release_held(move held)
+    match attempted {
+        .Ok(result) => .Ok([result]),
+        .Err(e) => .Err(e)
+    }
+}
+
+fn exit_code_for(results: Vec<claim.core.ClaimResult>) -> u8 {
+    let code: u8 = 0
+    for result in results {
+        if result.status == "not_found" || result.status == "tied" {
+            code = 2
+        } else if result.status == "error" && code == 0 {
+            code = 1
+        }
+    }
+    code
+}
+
+fn run_headless(opts: Options, state_path: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    loop {
+        match run_claim(state_path, opts.dry_run, opts.force, true) {
+            .Err(e) => {
+                print_err(e.msg)
+                return e.code
+            }
+            .Ok(results) => {
+                for result in results {
+                    print_line(result.message)
+                }
+                let store = claim.core.load_store(state_path) catch {
+                    claim.core.Err { .. } => claim.core.Store { path: state_path.clone() }
+                }
+                if !opts.watch || claim.core.all_claimed_today(store) {
+                    return exit_code_for(results)
+                }
+                print_line("Watch: not claimed yet; next check in 30 minutes.")
+                std.time.sleep(std.time.seconds(claim.core.WATCH_INTERVAL_SECONDS.to_i64()))
+            }
+        }
+    }
+}
+
+const MENU: str = "[c]heck  [Enter/k] claim  [A] claim all  [l]ogin/add  [s]witch  [w]atch  [h]istory  [o] logout  [d]elete  [X] logout all  [q]uit"
+
+fn report(attempted: Result<Vec<claim.core.ClaimResult>, claim.core.Err>) needs { std.sys.Stdio } {
+    match attempted {
+        .Ok(results) => {
+            for result in results {
+                print_line(result.message)
+            }
+        }
+        .Err(e) => print_line(e.msg)
+    }
+}
+
+fn do_switch(mut reader: Reader, state_path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    let loaded = try claim.core.load_store(state_path)
+    let store = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            print_line(e.msg)
+            return
+        }
+    }
+    if store.accounts.len() == 0 {
+        print_line("No accounts yet.")
+        return
+    }
+    for i in 0..store.accounts.len() {
+        let account = store.accounts[i]
+        let marker = if account.msisdn == store.active_msisdn { "*" } else { " " }
+        let n = i + 1
+        let name = claim.core.display_name(account)
+        let login_state = if claim.core.logged_in(account) { "logged in" } else { "not logged in" }
+        let claim_state = if claim.core.claimed_today(account) { "claimed today" } else { "not claimed today" }
+        print_line("$marker $n. $name  $login_state  $claim_state")
+    }
+    let choice = (ask(mut reader, "Switch to number: ") ?? "").trim()
+    let parsed = std.num.parse_u64(choice) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if parsed < 1 || parsed > store.accounts.len() {
+        print_line("Cancelled.")
+        return
+    }
+    store.active_msisdn = store.accounts[parsed - 1].msisdn.clone()
+    let chosen_name = claim.core.display_name(store.accounts[parsed - 1])
+    match try claim.core.save_store(store) {
+        .Ok(_) => print_line(claim.core.cat("Active account: ", chosen_name)),
+        .Err(e) => print_line(e.msg)
+    }
+}
+
+fn do_history(state_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = claim.core.read_history(state_path, 30)
+    if entries.len() == 0 {
+        print_line("No claim history yet.")
+        return
+    }
+    for entry in entries {
+        let label = claim.core.field_str(entry, "label")
+        let label_text = if label.is_empty() { "" } else { claim.core.cat(label, " ") }
+        let pack = claim.core.field_str(entry, "pack")
+        let pack_text = if pack.is_empty() { "" } else { claim.core.cat("  ", pack) }
+        let time = claim.core.field_str(entry, "time")
+        let number = claim.core.field_str(entry, "number")
+        let result = claim.core.field_str(entry, "result")
+        print_line("$time  $label_text$number  $result$pack_text")
+    }
+}
+
+fn do_logout(state_path: str, delete: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let held = match move with_lock(state_path) {
+        .Some(h) => h,
+        .None => {
+            print_line("Another claim run is already in progress")
+            return
+        }
+    }
+    let loaded = try claim.core.load_store(state_path)
+    let store = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            release_held(move held)
+            print_line(e.msg)
+            return
+        }
+    }
+    let idx = claim.core.active_index(store)
+    if idx < 0 {
+        release_held(move held)
+        print_line("No account selected.")
+        return
+    }
+    let name = claim.core.display_name(store.accounts[idx.to_u64()])
+    let attempted = if delete {
+        let target = store.accounts[idx.to_u64()].msisdn.clone()
+        claim.core.remove_account(mut store, target)
+        try claim.core.save_store(store)
+    } else {
+        try claim.core.logout_account(mut store, idx.to_u64())
+    }
+    release_held(move held)
+    match attempted {
+        .Ok(_) => print_line(if delete { "Deleted $name." } else { "Tokens deleted for $name." }),
+        .Err(e) => print_line(e.msg)
+    }
+}
+
+fn do_logout_all(mut reader: Reader, state_path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let store = claim.core.load_store(state_path) catch {
+        claim.core.Err { .. } => claim.core.Store { path: state_path.clone() }
+    }
+    if store.accounts.len() == 0 {
+        print_line("No saved accounts or data.")
+        return
+    }
+    let count = store.accounts.len()
+    let confirm = (ask(mut reader, "Logout ALL $count account(s) and delete all saved tokens/state? [y/N] ") ?? "").trim()
+    if claim.core.lower(confirm) != "y" {
+        print_line("Cancelled.")
+        return
+    }
+    let history_confirm = (ask(mut reader, "Also delete claim history? [y/N] ") ?? "").trim()
+    let include_history = claim.core.lower(history_confirm) == "y"
+    let held = match move with_lock(state_path) {
+        .Some(h) => h,
+        .None => {
+            print_line("Another claim run is already in progress")
+            return
+        }
+    }
+    let fresh = claim.core.load_store(state_path) catch {
+        claim.core.Err { .. } => claim.core.Store { path: state_path.clone() }
+    }
+    let attempted = try claim.core.logout_all(mut fresh, include_history)
+    release_held(move held)
+    match attempted {
+        .Ok(removed) => {
+            let suffix = if include_history { " and claim history." } else { "; claim history kept." }
+            print_line(claim.core.cat("Logged out all: deleted $removed account(s)", suffix))
+        }
+        .Err(e) => print_line(e.msg)
+    }
+}
+
+fn run_line_ui(mut reader: Reader, opts: Options, state_path: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+{
+    print_line(claim.core.ONE_SESSION_WARNING)
+    loop {
+        print_line("")
+        let store = claim.core.load_store(state_path) catch {
+            claim.core.Err { .. } => claim.core.Store { path: state_path.clone() }
+        }
+        for line in status_lines(store, opts.dry_run) {
+            print_line(line)
+        }
+        print_line(MENU)
+        let choice_line = ask(mut reader, "> ")
+        if choice_line is .None { return 0 }
+        let choice = (choice_line ?? "").trim()
+        if choice == "q" || choice == "quit" || choice == "exit" {
+            return 0
+        } else if choice == "c" {
+            report(run_claim(state_path, true, opts.force, false))
+        } else if choice.is_empty() || choice == "k" {
+            if opts.dry_run {
+                print_line("Dry-run mode: claiming is disabled.")
+            } else {
+                report(run_claim(state_path, false, opts.force, false))
+            }
+        } else if choice == "A" {
+            if opts.dry_run {
+                print_line("Dry-run mode: claiming is disabled.")
+            } else {
+                report(run_claim(state_path, false, opts.force, true))
+            }
+        } else if choice == "l" {
+            match do_login(mut reader, state_path) {
+                .Ok(_) => {}
+                .Err(e) => print_line(e.msg)
+            }
+        } else if choice == "s" {
+            do_switch(mut reader, state_path)
+        } else if choice == "w" {
+            // Line UI has no background timer; run one pass now and point
+            // at headless --watch for the real 30-minute loop.
+            print_line("Watch pass now; for continuous 30-minute watch run with --watch.")
+            report(run_claim(state_path, opts.dry_run, opts.force, true))
+        } else if choice == "h" {
+            do_history(state_path)
+        } else if choice == "o" {
+            do_logout(state_path, false)
+        } else if choice == "d" {
+            let confirm = (ask(mut reader, "Delete active account and its tokens? [y/N] ") ?? "").trim()
+            if claim.core.lower(confirm) == "y" { do_logout(state_path, true) }
+        } else if choice == "X" {
+            do_logout_all(mut reader, state_path)
+        } else {
+            print_line(claim.core.cat("Unknown key. ", MENU))
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let opts = Options {}
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--dry-run" {
+                opts.dry_run = true
+            } else if arg == "--login" {
+                opts.login = true
+            } else if arg == "--force" {
+                opts.force = true
+            } else if arg == "--watch" {
+                opts.watch = true
+            } else if arg == "--self-test" {
+                opts.self_test = true
+            } else if arg == "--state" && i + 1 < args.len() {
+                i += 1
+                opts.state = args[i].clone()
+            } else if arg == "--help" || arg == "-h" {
+                print_line("Ncell daily free 100MB claim TUI [Blood EXPERIMENTAL] (claim-only).")
+                print_line("Usage: ncell-claim-blood-tui [--dry-run] [--login] [--force] [--watch] [--self-test] [--state PATH]")
+                print_line(claim.core.ONE_SESSION_WARNING)
+                return 0
+            } else {
+                print_err("Unknown argument: $arg (try --help)")
+                return 1
+            }
+            i += 1
+        }
+        if opts.self_test {
+            return claim.core.self_test()
+        }
+        let state_path = if opts.state.is_empty() {
+            claim.core.default_state_path()
+        } else {
+            opts.state
+        }
+        if opts.watch {
+            return run_headless(opts, state_path)
+        }
+        if !std.sys.Stdio.is_tty(0) {
+            if opts.login {
+                print_err("--login needs an interactive terminal.")
+                return 3
+            }
+            return run_headless(opts, state_path)
+        }
+        let reader = Reader { lines: std.io.StdinLineReader.new(std.io.Options {}) }
+        if opts.login {
+            match do_login(mut reader, state_path) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    print_err(e.msg)
+                    return e.code
+                }
+            }
+        }
+        run_line_ui(mut reader, opts, state_path)
+    }
+}

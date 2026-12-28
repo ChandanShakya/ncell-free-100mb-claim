@@ -1,0 +1,498 @@
+namespace claim.gui
+
+// Native GUI for the Ncell daily free 100MB claim tool (claim-only).
+// EXPERIMENTAL Blood version: Blood is early pre-alpha (no backward
+// compatibility before 1.0, ownership checker has known gaps). HTTPS
+// goes through the system `curl` binary (audited OS TLS), not Blood's
+// unaudited pkg/tls. Native window via pkg/ui — no browser, no local
+// server, no listening port.
+//
+// WARNING: Ncell allows one session per number; OTP login here logs
+// your phone app out. Unofficial; not affiliated with Ncell.
+//
+// Known limitation vs the Rust/Go/Python GUIs: ui.app.run has no
+// close-window hook, so closing the window quits (no
+// keep-running-in-background / remember-choice, no tray). Watch mode
+// runs while the window stays open; use the TUI `--watch` headless
+// mode for unattended auto-claim. Dark theme only (ui.app standard).
+
+pub enum Msg {
+    Number(str)
+    Label(str)
+    Otp(str)
+    SendOtp
+    VerifyOtp
+    Claim
+    Check
+    ClaimAll
+    ToggleWatch
+    Tick
+    History
+    Logout
+    Remove
+    LogoutAll
+    ToggleLang
+    Quit
+}
+
+pub struct State {
+    state_path: str = ""
+    dry_run: bool = false
+    force: bool = false
+    number: str = ""
+    label: str = ""
+    otp: str = ""
+    pending_msisdn: str = ""
+    status: str = ""
+    message: str = ""
+    watching: bool = false
+    nepali: bool = false
+    show_history: bool = false
+    confirm_logout_all: bool = false
+    confirm_remove: bool = false
+}
+
+fn number_msg(move v: str) -> Msg { .Number(move v) }
+fn label_msg(move v: str) -> Msg { .Label(move v) }
+fn otp_msg(move v: str) -> Msg { .Otp(move v) }
+
+fn t(nepali: bool, en: str, ne: str) -> str {
+    if nepali { ne.clone() } else { en.clone() }
+}
+
+fn refresh_status(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let store = claim.core.load_store(s.state_path) catch {
+        claim.core.Err { .. } => {
+            s.status = "State file is unreadable"
+            return
+        }
+    }
+    if store.accounts.len() == 0 {
+        s.status = t(s.nepali, "No account yet. Log in with OTP below.", "खाता छैन। तल OTP ले लगइन गर्नुहोस्।")
+        return
+    }
+    let text = ""
+    for account in store.accounts {
+        let marker = if account.msisdn == store.active_msisdn { "* " } else { "  " }
+        let name = claim.core.display_name(account)
+        let claim_state = if claim.core.claimed_today(account) {
+            t(s.nepali, "Claimed today", "आज दाबी भयो")
+        } else if claim.core.logged_in(account) {
+            t(s.nepali, "Not claimed today", "आज दाबी भएको छैन")
+        } else {
+            t(s.nepali, "Not logged in", "लगइन छैन")
+        }
+        if !text.is_empty() { text.push("\n") }
+        text.push("$marker$name — $claim_state")
+    }
+    s.status = text
+}
+
+fn with_lock(state_path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    let dir = claim.core.parent_dir(state_path).clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    std.sys.Fs.try_lock_path(state_path) catch { std.sys.IoError { .. } => .None }
+}
+
+fn release_held(move held: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move held)
+}
+
+fn do_claim(mut s: State, dry_run: bool, all: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    if s.dry_run && !dry_run {
+        s.message = "Dry-run mode: claiming is disabled."
+        return
+    }
+    let held = match move with_lock(s.state_path) {
+        .Some(h) => h,
+        .None => {
+            s.message = "Another claim run is already in progress"
+            return
+        }
+    }
+    let loaded = try claim.core.load_store(s.state_path)
+    let store = match loaded {
+        .Ok(st) => st,
+        .Err(e) => {
+            release_held(move held)
+            s.message = e.msg
+            return
+        }
+    }
+    if store.accounts.len() == 0 {
+        release_held(move held)
+        s.message = "No saved login. Log in with OTP first."
+        return
+    }
+    if all {
+        let results = claim.core.claim_all(mut store, dry_run, s.force, !dry_run)
+        release_held(move held)
+        let text = ""
+        for result in results {
+            if !text.is_empty() { text.push("\n") }
+            text.push(result.message)
+        }
+        s.message = text
+    } else {
+        let idx = claim.core.active_index(store)
+        let attempted = try claim.core.check_and_claim(mut store, idx.to_u64(), dry_run, s.force, !dry_run)
+        release_held(move held)
+        match attempted {
+            .Ok(result) => s.message = result.message,
+            .Err(e) => s.message = e.msg
+        }
+    }
+    refresh_status(mut s)
+}
+
+fn do_send_otp(mut s: State)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    s.message = claim.core.ONE_SESSION_WARNING
+    let normalized = try claim.core.normalize_msisdn(s.number)
+    let msisdn = match normalized {
+        .Ok(m) => m,
+        .Err(e) => {
+            s.message = e.msg
+            return
+        }
+    }
+    let loaded = try claim.core.load_store(s.state_path)
+    let store = match loaded {
+        .Ok(st) => st,
+        .Err(e) => {
+            s.message = e.msg
+            return
+        }
+    }
+    let label = if s.label.len() > 40 { s.label[0..40].clone() } else { s.label.clone() }
+    let idx = claim.core.ensure_account(mut store, msisdn, label)
+    let held = match move with_lock(s.state_path) {
+        .Some(h) => h,
+        .None => {
+            s.message = "Another claim run is already in progress"
+            return
+        }
+    }
+    let requested = try claim.core.request_otp(mut store, idx, msisdn)
+    match requested {
+        .Ok(_) => {
+            let saved = try claim.core.save_store(store)
+            release_held(move held)
+            match saved {
+                .Ok(_) => {
+                    s.pending_msisdn = msisdn.clone()
+                    let masked = claim.core.mask_msisdn(msisdn)
+                    s.message = claim.core.cat("OTP sent to $masked. ", claim.core.ONE_SESSION_WARNING)
+                }
+                .Err(e) => s.message = e.msg
+            }
+        }
+        .Err(e) => {
+            release_held(move held)
+            s.message = e.msg
+        }
+    }
+}
+
+fn do_verify_otp(mut s: State)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Clock }
+{
+    let msisdn = if s.pending_msisdn.is_empty() {
+        let normalized = try claim.core.normalize_msisdn(s.number)
+        match normalized {
+            .Ok(m) => m,
+            .Err(e) => {
+                s.message = e.msg
+                return
+            }
+        }
+    } else {
+        s.pending_msisdn.clone()
+    }
+    let loaded = try claim.core.load_store(s.state_path)
+    let store = match loaded {
+        .Ok(st) => st,
+        .Err(e) => {
+            s.message = e.msg
+            return
+        }
+    }
+    let idx = claim.core.find_account(store, msisdn)
+    if idx < 0 {
+        s.message = "Request an OTP first."
+        return
+    }
+    let held = match move with_lock(s.state_path) {
+        .Some(h) => h,
+        .None => {
+            s.message = "Another claim run is already in progress"
+            return
+        }
+    }
+    let validated = try claim.core.validate_otp(mut store, idx.to_u64(), s.otp)
+    match validated {
+        .Ok(_) => {
+            store.active_msisdn = msisdn.clone()
+            let saved = try claim.core.save_store(store)
+            release_held(move held)
+            match saved {
+                .Ok(_) => {
+                    s.otp = ""
+                    s.pending_msisdn = ""
+                    s.message = claim.core.cat(claim.core.cat("Logged in as ", claim.core.display_name(store.accounts[idx.to_u64()])), ".")
+                }
+                .Err(e) => s.message = e.msg
+            }
+        }
+        .Err(e) => {
+            release_held(move held)
+            s.message = e.msg
+        }
+    }
+    refresh_status(mut s)
+}
+
+fn do_logout(mut s: State, delete: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let held = match move with_lock(s.state_path) {
+        .Some(h) => h,
+        .None => {
+            s.message = "Another claim run is already in progress"
+            return
+        }
+    }
+    let loaded = try claim.core.load_store(s.state_path)
+    let store = match loaded {
+        .Ok(st) => st,
+        .Err(e) => {
+            release_held(move held)
+            s.message = e.msg
+            return
+        }
+    }
+    let idx = claim.core.active_index(store)
+    if idx < 0 {
+        release_held(move held)
+        s.message = "No account selected."
+        return
+    }
+    let name = claim.core.display_name(store.accounts[idx.to_u64()])
+    let attempted = if delete {
+        let target = store.accounts[idx.to_u64()].msisdn.clone()
+        claim.core.remove_account(mut store, target)
+        try claim.core.save_store(store)
+    } else {
+        try claim.core.logout_account(mut store, idx.to_u64())
+    }
+    release_held(move held)
+    match attempted {
+        .Ok(_) => s.message = if delete { "Deleted $name." } else { "Tokens deleted for $name." },
+        .Err(e) => s.message = e.msg
+    }
+    refresh_status(mut s)
+}
+
+fn do_logout_all(mut s: State)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let held = match move with_lock(s.state_path) {
+        .Some(h) => h,
+        .None => {
+            s.message = "Another claim run is already in progress"
+            return
+        }
+    }
+    let loaded = try claim.core.load_store(s.state_path)
+    let store = match loaded {
+        .Ok(st) => st,
+        .Err(e) => {
+            release_held(move held)
+            s.message = e.msg
+            return
+        }
+    }
+    if store.accounts.len() == 0 {
+        release_held(move held)
+        s.message = "No saved accounts or data."
+        return
+    }
+    // History deletion is confirmed separately in other versions; here
+    // the second press deletes accounts+state and history together,
+    // and the confirm message says so.
+    let attempted = try claim.core.logout_all(mut store, true)
+    release_held(move held)
+    match attempted {
+        .Ok(removed) => s.message = "Logged out all: deleted $removed account(s) and claim history.",
+        .Err(e) => s.message = e.msg
+    }
+    refresh_status(mut s)
+}
+
+fn history_text(state_path: str) -> str needs { std.sys.Fs } {
+    let entries = claim.core.read_history(state_path, 15)
+    if entries.len() == 0 { return "No claim history yet." }
+    let text = ""
+    for entry in entries {
+        let time = claim.core.field_str(entry, "time")
+        let number = claim.core.field_str(entry, "number")
+        let result = claim.core.field_str(entry, "result")
+        let pack = claim.core.field_str(entry, "pack")
+        if !text.is_empty() { text.push("\n") }
+        text.push("$time  $number  $result")
+        if !pack.is_empty() { text.push("  $pack") }
+    }
+    text
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.text("title", t(s.nepali, "Ncell Free 100MB Claim", "Ncell निःशुल्क 100MB दाबी"), ui.StyleId.none())
+        v.text("subtitle", "Blood EXPERIMENTAL — pre-alpha language", ui.StyleId.none())
+        v.text("status", s.status, ui.StyleId.none())
+        ui.kit.button(mut v, "claim", t(s.nepali, "Claim 100MB", "100MB दाबी गर्नुहोस्"), ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Claim)
+        v.row("row1", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "check", t(s.nepali, "Check", "जाँच"), ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Check)
+            ui.kit.button(mut v, "claim-all", t(s.nepali, "Claim all", "सबै दाबी"), ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ClaimAll)
+            ui.kit.button(mut v, "watch", if s.watching {
+                t(s.nepali, "Watch: on", "Watch: on")
+            } else {
+                t(s.nepali, "Auto-claim watch (30 min)", "Auto-claim watch (३० मिनेट)")
+            }, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .ToggleWatch)
+        }
+        v.field("number", t(s.nepali, "Ncell number", "Ncell नम्बर"), s.number, ui.FieldSpec {}, number_msg)
+        v.field("label", t(s.nepali, "Label (optional)", "लेबल (वैकल्पिक)"), s.label, ui.FieldSpec {}, label_msg)
+        v.row("row2", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "send-otp", t(s.nepali, "Send OTP", "OTP पठाउनुहोस्"), ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .SendOtp)
+            ui.kit.button(mut v, "verify-otp", t(s.nepali, "Verify OTP", "OTP प्रमाणित"), ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .VerifyOtp)
+        }
+        v.field("otp", t(s.nepali, "OTP code", "OTP कोड"), s.otp, ui.FieldSpec {}, otp_msg)
+        v.row("row3", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "history", t(s.nepali, "History", "इतिहास"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .History)
+            ui.kit.button(mut v, "logout", t(s.nepali, "Logout (delete tokens)", "लगआउट (टोकन मेट्नुहोस्)"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Logout)
+            ui.kit.button(mut v, "remove", if s.confirm_remove {
+                "Confirm remove?"
+            } else {
+                t(s.nepali, "Remove account", "खाता हटाउनुहोस्")
+            }, ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Remove)
+        }
+        v.row("row4", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "logout-all", if s.confirm_logout_all {
+                "Confirm: delete ALL data + history?"
+            } else {
+                t(s.nepali, "Logout all / delete all data", "सबै लगआउट / सबै डाटा मेट्नुहोस्")
+            }, ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .LogoutAll)
+            ui.kit.button(mut v, "lang", if s.nepali { "English" } else { "नेपाली" }, ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .ToggleLang)
+            ui.kit.button(mut v, "quit", t(s.nepali, "Quit", "बन्द गर्नुहोस्"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Quit)
+        }
+        v.text("message", s.message, ui.StyleId.none())
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let state_path = claim.core.default_state_path()
+        let dry_run = false
+        let force = false
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--self-test" {
+                return claim.core.self_test()
+            } else if arg == "--dry-run" {
+                dry_run = true
+            } else if arg == "--force" {
+                force = true
+            } else if arg == "--state" && i + 1 < args.len() {
+                i += 1
+                state_path = args[i].clone()
+            } else if arg == "--quit" {
+                std.sys.Stdio.eprintln("Blood GUI has no background instance; nothing to stop.")
+                return 0
+            } else if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.eprintln("Ncell daily free 100MB claim GUI [Blood EXPERIMENTAL] (claim-only).")
+                std.sys.Stdio.eprintln("Usage: ncell-claim-blood-gui [--dry-run] [--force] [--self-test] [--state PATH]")
+                std.sys.Stdio.eprintln(claim.core.ONE_SESSION_WARNING)
+                return 0
+            } else {
+                std.sys.Stdio.eprintln("Unknown argument: $arg (try --help)")
+                return 1
+            }
+            i += 1
+        }
+        let initial = State { state_path: state_path, dry_run: dry_run, force: force }
+        initial.message = claim.core.ONE_SESSION_WARNING
+        refresh_status(mut initial)
+        ui.app.run("Ncell Free 100MB Claim [Blood EXPERIMENTAL]", 420.0, 640.0, move initial, draw,
+            fn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+                match move msg {
+                    .Number(v) => s.number = v,
+                    .Label(v) => s.label = v,
+                    .Otp(v) => s.otp = v,
+                    .SendOtp => do_send_otp(mut s),
+                    .VerifyOtp => do_verify_otp(mut s),
+                    .Claim => do_claim(mut s, false, false),
+                    .Check => do_claim(mut s, true, false),
+                    .ClaimAll => do_claim(mut s, false, true),
+                    .ToggleWatch => {
+                        s.watching = !s.watching
+                        if s.watching {
+                            s.message = "Watch on: checking every 30 minutes until claimed today (window must stay open)."
+                            do_claim(mut s, s.dry_run, true)
+                            cmds.after(std.time.seconds(claim.core.WATCH_INTERVAL_SECONDS.to_i64()), .Tick)
+                        } else {
+                            s.message = "Watch off."
+                        }
+                    }
+                    .Tick => {
+                        if s.watching {
+                            do_claim(mut s, s.dry_run, true)
+                            let store = claim.core.load_store(s.state_path) catch {
+                                claim.core.Err { .. } => claim.core.Store { path: s.state_path.clone() }
+                            }
+                            if claim.core.all_claimed_today(store) {
+                                s.watching = false
+                                s.message = "Watch: all accounts claimed today; stopping."
+                            } else {
+                                cmds.after(std.time.seconds(claim.core.WATCH_INTERVAL_SECONDS.to_i64()), .Tick)
+                            }
+                        }
+                    }
+                    .History => {
+                        s.show_history = !s.show_history
+                        s.message = if s.show_history { history_text(s.state_path) } else { "" }
+                    }
+                    .Logout => do_logout(mut s, false),
+                    .Remove => {
+                        if s.confirm_remove {
+                            s.confirm_remove = false
+                            do_logout(mut s, true)
+                        } else {
+                            s.confirm_remove = true
+                            s.message = "Press Remove again to delete the active account and its tokens."
+                        }
+                    }
+                    .LogoutAll => {
+                        if s.confirm_logout_all {
+                            s.confirm_logout_all = false
+                            do_logout_all(mut s)
+                        } else {
+                            s.confirm_logout_all = true
+                            s.message = "Press Logout all again to delete ALL accounts, tokens, state and claim history."
+                        }
+                    }
+                    .ToggleLang => {
+                        s.nepali = !s.nepali
+                        refresh_status(mut s)
+                    }
+                    .Quit => cmds.quit()
+                }
+            })
+    }
+}

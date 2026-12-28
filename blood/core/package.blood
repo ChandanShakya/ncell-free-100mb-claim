@@ -1,0 +1,4 @@
+Package {
+    name: "claim.core"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "claim.tui"
+    entry: "claim.tui.main"
+    deps: [Dep { name: "claim.core", caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random] }]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random, .Tty]
+}

@@ -1,0 +1,424 @@
+namespace claim.core
+
+// Multi-account state store + claim history + notifications.
+// Port of python/claim_core.py. State file mode 0600 on Unix (chmod),
+// atomic replace via temp file + rename. EXPERIMENTAL Blood version.
+//
+// WARNING: Ncell allows ONE session per number -- logging in here logs
+// the phone app out, and logging back into the app kills these tokens.
+
+pub const ONE_SESSION_WARNING: str = "Warning: Ncell allows one session per number; logging in here will log your phone app out (and logging back into the app kills this tool's tokens). Pick one: this tool OR the app."
+
+pub const WATCH_INTERVAL_SECONDS: u64 = 1800
+
+pub struct Account {
+    msisdn: str = "",
+    label: str = "",
+    device_id: str = "",
+    access_token: str = "",
+    refresh_token: str = "",
+    expires_at_ms: i64 = 0,
+    last_claim_date: str = "",
+    last_claim_code: str = "",
+}
+
+pub struct Store {
+    path: str,
+    accounts: Vec<Account> = [],
+    active_msisdn: str = "",
+}
+
+// --- small helpers -------------------------------------------------------
+
+pub fn normalize_msisdn(raw: str) -> str fails { Err } {
+    let clean = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c != 32u8 && c != 45u8 && c != 9u8 { clean.push(raw[i..i + 1].clone()) }
+    }
+    if clean.starts_with("+977") {
+        clean = clean[4..clean.len()].clone()
+    } else if clean.starts_with("977") && clean.len() == 13 {
+        clean = clean[3..clean.len()].clone()
+    }
+    if clean.len() != 10 || !clean.starts_with("9") { fail err("Enter a valid 10-digit Ncell mobile number") }
+    for i in 0..clean.len() {
+        let c = clean.byte(i)
+        if c < 48u8 || c > 57u8 { fail err("Enter a valid 10-digit Ncell mobile number") }
+    }
+    clean.clone()
+}
+
+pub fn mask_msisdn(msisdn: str) -> str {
+    if msisdn.len() != 10 { return "***" }
+    let head = msisdn[0..2]
+    let tail = msisdn[8..10]
+    "$head******$tail"
+}
+
+pub fn display_name(account: Account) -> str {
+    let masked = if account.msisdn.is_empty() { "(no number)" } else { mask_msisdn(account.msisdn) }
+    if account.label.is_empty() { return masked }
+    let label = account.label
+    "$label ($masked)"
+}
+
+pub fn logged_in(account: Account) -> bool {
+    !account.msisdn.is_empty() && !account.access_token.is_empty()
+}
+
+// Nepal is fixed UTC+05:45 (no DST), so a fixed offset is exact.
+fn nepal_parts() -> (i64, u64, u64, u64, u64, u64) needs { std.sys.Clock } {
+    let secs = std.time.wall_ns() / 1000000000 + 20700
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let date = std.time.civil_from_days(days)
+    (date.year.to_i64(), date.month.to_u64(), date.day.to_u64(),
+     (rem / 3600).to_u64(), ((rem % 3600) / 60).to_u64(), (rem % 60).to_u64())
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { return "0$n" }
+    "$n"
+}
+
+pub fn nepal_today() -> str needs { std.sys.Clock } {
+    let (y, m, d, _, _, _) = nepal_parts()
+    let mm = pad2(m)
+    let dd = pad2(d)
+    "$y-$mm-$dd"
+}
+
+pub fn nepal_now_text() -> str needs { std.sys.Clock } {
+    let (y, m, d, hh, mi, ss) = nepal_parts()
+    let mm = pad2(m)
+    let dd = pad2(d)
+    let h = pad2(hh)
+    let min = pad2(mi)
+    let sec = pad2(ss)
+    "$y-$mm-$dd $h:$min:$sec +0545"
+}
+
+pub fn utc_timestamp() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let secs = ns / 1000000000
+    let ms = (ns % 1000000000) / 1000000
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let date = std.time.civil_from_days(days)
+    let y = date.year
+    let mo = pad2(date.month.to_u64())
+    let d = pad2(date.day.to_u64())
+    let h = pad2((rem / 3600).to_u64())
+    let mi = pad2(((rem % 3600) / 60).to_u64())
+    let sec = pad2((rem % 60).to_u64())
+    let ms_text = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+    cat(cat("$y-$mo-$d", "T"), cat("$h:$mi:$sec.$ms_text", "Z"))
+}
+
+pub fn claimed_today(account: Account) -> bool needs { std.sys.Clock } {
+    account.last_claim_date == nepal_today()
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } {
+    let data = std.sys.Random.bytes(bytes) catch { std.os.Errno { .. } => [] }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        out.push(hex[(b / 16u8).to_u64()..(b / 16u8).to_u64() + 1])
+        out.push(hex[(b % 16u8).to_u64()..(b % 16u8).to_u64() + 1])
+    }
+    if out.is_empty() { return "0000000000000000" }
+    out
+}
+
+pub fn new_uuid() -> str needs { std.sys.Random } {
+    let h = random_hex(16)
+    let a = h[0..8]
+    let b = h[8..12]
+    let c = h[12..16]
+    let d = h[16..20]
+    let e = h[20..32]
+    "$a-$b-$c-$d-$e"
+}
+
+// --- paths ---------------------------------------------------------------
+
+pub fn parent_dir(path: str) -> str {
+    let last: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 { last = i.to_i64() }
+    }
+    if last < 0 { return "." }
+    if last == 0 { return path[0..1] }
+    path[0..last.to_u64()].clone()
+}
+
+pub fn join_path(dir: str, leaf: str) -> str {
+    let dir = dir.clone()
+    if dir.is_empty() { return leaf.clone() }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let last = dir.byte(dir.len() - 1)
+    if last == 47u8 || last == 92u8 { return cat(dir, leaf) }
+    cat(cat(dir, sep), leaf)
+}
+
+pub fn default_state_path() -> str needs { std.sys.Env } {
+    let override_path = std.sys.Env.var("NCELL_CLAIM_STATE") ?? ""
+    if !override_path.is_empty() { return override_path }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.windows() {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let base = if appdata.is_empty() {
+            join_path(join_path(home, "AppData"), "Roaming")
+        } else {
+            appdata
+        }
+        return join_path(join_path(base, "ncell-free-100mb"), "state.json")
+    }
+    if std.os.macos() {
+        let base = join_path(join_path(home, "Library"), "Application Support")
+        return join_path(join_path(base, "ncell-free-100mb"), "state.json")
+    }
+    let state_home = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let base = if state_home.is_empty() {
+        join_path(join_path(home, ".local"), "state")
+    } else {
+        state_home
+    }
+    join_path(join_path(base, "ncell-free-100mb"), "state.json")
+}
+
+pub fn history_path(state_path: str) -> str {
+    join_path(parent_dir(state_path).clone().clone(), "history.jsonl")
+}
+
+pub fn settings_path(state_path: str) -> str {
+    join_path(parent_dir(state_path).clone().clone(), "gui-settings.json")
+}
+
+// --- file IO -------------------------------------------------------------
+
+fn chmod_quiet(path: str, mode: str) needs { std.sys.Process } {
+    if std.os.windows() { return }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+pub fn atomic_write(path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Err } {
+    let dir = parent_dir(path).clone()
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { fail err("Cannot create state directory: $dir") }
+    chmod_quiet(dir, "700")
+    let tmp = cat(cat(path, ".tmp-"), random_hex(4))
+    let written = try std.sys.write_text(tmp, text)
+    if written is .Err(_) { fail err("Cannot write state file: $path") }
+    chmod_quiet(tmp, "600")
+    let renamed = try std.sys.Fs.rename(tmp, path)
+    if renamed is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail err("Cannot replace state file: $path")
+    }
+    chmod_quiet(path, "600")
+}
+
+fn account_to_value(a: Account) -> Value {
+    obj([
+        ("msisdn", s(a.msisdn)),
+        ("label", s(a.label)),
+        ("deviceId", s(a.device_id)),
+        ("accessToken", s(a.access_token)),
+        ("refreshToken", s(a.refresh_token)),
+        ("expiresAtMs", Value.Num(a.expires_at_ms.to_f64())),
+        ("lastClaimDate", s(a.last_claim_date)),
+        ("lastClaimCode", s(a.last_claim_code)),
+    ])
+}
+
+fn account_from_value(v: Value) -> Account {
+    Account {
+        msisdn: field_str(v, "msisdn"),
+        label: field_str(v, "label"),
+        device_id: field_str(v, "deviceId"),
+        access_token: field_str(v, "accessToken"),
+        refresh_token: field_str(v, "refreshToken"),
+        expires_at_ms: to_int_like(get(v, "expiresAtMs")),
+        last_claim_date: field_str(v, "lastClaimDate"),
+        last_claim_code: field_str(v, "lastClaimCode"),
+    }
+}
+
+pub fn load_store(path: str) -> Store needs { std.sys.Fs } fails { Err } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return Store { path: path.clone() } }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail err("State file is unreadable: $path")
+        std.Malformed { .. } => fail err("State file is not valid UTF-8: $path")
+    }
+    let data = parse_json(text) catch { Err { .. } => fail err("State file is not valid JSON: $path") }
+    if !(data is Value.Obj(_)) { fail err("State file is not a JSON object: $path") }
+    let store = Store { path: path.clone() }
+    let accounts = get(data, "accounts")
+    if accounts is .Some(Value.Arr(items)) {
+        for item in items {
+            let account = account_from_value(item)
+            if !account.msisdn.is_empty() { store.accounts.push(account) }
+        }
+        store.active_msisdn = field_str(data, "activeMsisdn")
+    } else if !field_str(data, "msisdn").is_empty() {
+        // Legacy single-account file.
+        let account = account_from_value(data)
+        store.active_msisdn = account.msisdn.clone()
+        store.accounts.push(account)
+    }
+    if store.accounts.len() > 0 && find_account(store, store.active_msisdn) < 0 {
+        store.active_msisdn = store.accounts[0].msisdn.clone()
+    }
+    store.clone()
+}
+
+pub fn save_store(store: Store) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Err } {
+    if store.accounts.len() == 0 {
+        let _ = try std.sys.Fs.remove(store.path)
+        return
+    }
+    let items: Vec<Value> = []
+    for account in store.accounts {
+        items.push(account_to_value(account))
+    }
+    let payload = obj([
+        ("version", Value.Num(2.0)),
+        ("activeMsisdn", s(store.active_msisdn)),
+        ("accounts", Value.Arr(move items)),
+    ])
+    atomic_write(store.path, cat(encode(payload), "\n"))?
+}
+
+pub fn find_account(store: Store, msisdn: str) -> i64 {
+    for i in 0..store.accounts.len() {
+        if store.accounts[i].msisdn == msisdn { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn active_index(store: Store) -> i64 {
+    let idx = find_account(store, store.active_msisdn)
+    if idx >= 0 { return idx }
+    if store.accounts.len() > 0 { return 0 }
+    -1
+}
+
+pub fn ensure_account(mut store: Store, msisdn: str, label: str) -> u64 {
+    let idx = find_account(store, msisdn)
+    if idx >= 0 {
+        if !label.is_empty() { store.accounts[idx.to_u64()].label = label.clone() }
+        store.active_msisdn = msisdn.clone()
+        return idx.to_u64()
+    }
+    store.accounts.push(Account { msisdn: msisdn.clone(), label: label.clone() })
+    store.active_msisdn = msisdn.clone()
+    store.accounts.len() - 1
+}
+
+pub fn remove_account(mut store: Store, msisdn: str) {
+    let kept: Vec<Account> = []
+    for i in 0..store.accounts.len() {
+        if store.accounts[i].msisdn != msisdn { kept.push(store.accounts[i].clone()) }
+    }
+    store.accounts.clear()
+    for account in kept {
+        store.accounts.push(account.clone())
+    }
+    if store.active_msisdn == msisdn {
+        store.active_msisdn = if store.accounts.len() > 0 { store.accounts[0].msisdn.clone() } else { "" }
+    }
+}
+
+// --- history -------------------------------------------------------------
+
+pub fn append_history(state_path: str, account: Account, result: str, pack_name: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    // History must never break a claim: all failures are swallowed.
+    let entry = obj([
+        ("time", s(nepal_now_text())),
+        ("date", s(nepal_today())),
+        ("number", s(if account.msisdn.is_empty() { "***" } else { mask_msisdn(account.msisdn) })),
+        ("label", s(account.label)),
+        ("result", s(result)),
+        ("pack", s(pack_name)),
+    ])
+    let path = history_path(state_path)
+    let dir = parent_dir(path).clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    chmod_quiet(dir, "700")
+    let existing = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let _ = try atomic_write(path, cat(cat(existing, encode(entry)), "\n"))
+}
+
+pub fn read_history(state_path: str, limit: u64) -> Vec<Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(history_path(state_path)) catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let entries: Vec<Value> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let parsed = try parse_json(line)
+        if parsed is .Ok(v) {
+            if v is Value.Obj(_) { entries.push(v) }
+        }
+    }
+    // Newest first, capped at limit.
+    let out: Vec<Value> = []
+    let i = entries.len()
+    while i > 0 && out.len() < limit {
+        i -= 1
+        out.push(entries[i].clone())
+    }
+    out
+}
+
+pub fn delete_history(state_path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(history_path(state_path))
+}
+
+// --- notifications (best-effort, silent degrade) --------------------------
+
+pub fn notify(title: str, body: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if std.os.linux() {
+        if std.sys.which("notify-send", .BinaryOnly) is .None { return }
+        let cmd = std.sys.command("notify-send")
+        std.sys.arg(mut cmd, title)
+        std.sys.arg(mut cmd, body)
+        let _ = try std.sys.Process.run_status(cmd)
+    } else if std.os.macos() {
+        let script = cat(cat(cat("display notification ", json_escape(body)), " with title "), json_escape(title))
+        let cmd = std.sys.command("osascript")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, script)
+        let _ = try std.sys.Process.run_status(cmd)
+    } else if std.os.windows() {
+        let ps = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $$null; $$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $$texts = $$xml.GetElementsByTagName('text'); $$texts.Item(0).AppendChild($$xml.CreateTextNode("
+        ps.push(ps_quote(title))
+        ps.push(")) > $$null; $$texts.Item(1).AppendChild($$xml.CreateTextNode(")
+        ps.push(ps_quote(body))
+        ps.push(")) > $$null; $$toast = [Windows.UI.Notifications.ToastNotification]::new($$xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Ncell Free 100MB Claim').Show($$toast)")
+        let cmd = std.sys.command("powershell")
+        std.sys.arg(mut cmd, "-NoProfile")
+        std.sys.arg(mut cmd, "-NonInteractive")
+        std.sys.arg(mut cmd, "-Command")
+        std.sys.arg(mut cmd, ps)
+        let _ = try std.sys.Process.run_status(cmd)
+    }
+}
+
+fn ps_quote(text: str) -> str {
+    cat(cat("'", text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")), "'")
+}

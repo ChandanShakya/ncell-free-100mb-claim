@@ -1,6 +1,7 @@
 # Install ncell-free-100mb-claim on Windows.
 # Usage:
 #   .\install.ps1                 # rust-gui (also go-gui, python-gui, *-tui), local binary or latest GitHub release
+#   (no Blood build for Windows - Blood Windows support is experimental)
 #   .\install.ps1 -App rust-tui
 # Uninstall: Remove-Item "$env:LOCALAPPDATA\ncell-claim\ncell-claim-*.exe"
 param(

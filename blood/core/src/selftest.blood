@@ -1,0 +1,155 @@
+namespace claim.core
+
+// Offline self-test: matcher checks + shared fixtures. No network.
+
+fn test_pack(code: str, price: Option<Value>, validity: Value, uom: str,
+             data_mb: Option<str>, name: str, category: str, description: str) -> Value {
+    let fields: Vec<(str, Value)> = [
+        ("ncellName", s(name)),
+        ("categoryName", s(category)),
+        ("displayInfo", obj([("displayName", s(name)), ("description", s(description))])),
+        ("techInfo", obj([
+            ("subscriptionCode", s(code)),
+            ("validity", validity.clone()),
+            ("validityUom", s(uom)),
+        ])),
+    ]
+    if price is .Some(p) {
+        fields.push(("productOfferingPrice", obj([("price", p.clone())])))
+    }
+    if data_mb is .Some(amount) {
+        fields.push(("accounts", Value.Arr([obj([
+            ("accountType", s("DATA")),
+            ("amount", s(amount.clone())),
+            ("amountUom", s("MB")),
+        ])])))
+    }
+    obj(fields)
+}
+
+fn plans_of(packs: Vec<Value>) -> Value {
+    obj([("availablePackages", Value.Arr(packs.clone()))])
+}
+
+fn fixtures_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let from_env = std.sys.Env.var("NCELL_CLAIM_FIXTURES") ?? ""
+    if !from_env.is_empty() { return .Some(from_env) }
+    for candidate in [
+        "shared/matcher-fixtures.json",
+        "../shared/matcher-fixtures.json",
+        "../../shared/matcher-fixtures.json",
+        "blood/../shared/matcher-fixtures.json",
+    ] {
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if exists { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
+pub fn run_fixtures() -> (u64, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let path = fixtures_path()
+    if path is .None { return (0, ["fixtures-not-found"]) }
+    let text = std.sys.Fs.read_text(path ?? "") catch {
+        std.sys.IoError { .. } => return (0, ["fixtures-unreadable"])
+        std.Malformed { .. } => return (0, ["fixtures-unreadable"])
+    }
+    let data = parse_json(text) catch { Err { .. } => return (0, ["fixtures-invalid"]) }
+    let cases = get(data, "cases")
+    let passed: u64 = 0
+    let failed: Vec<str> = []
+    if cases is .Some(Value.Arr(items)) {
+        for case in items {
+            let catalog = get(case, "catalog") ?? obj([])
+            let expected = get(case, "expected") ?? obj([])
+            let result = find_free_pack(catalog)
+            let code = if result.pack is .Some(p) { subscription_code(p) } else { "" }
+            let expected_code = str_field(get(expected, "matchCode"))
+            let expected_tied = get(expected, "tied") is .Some(Value.Bool(true))
+            if code == expected_code && result.tied == expected_tied {
+                passed += 1
+            } else {
+                failed.push(field_str(case, "name"))
+            }
+        }
+    }
+    (passed, failed)
+}
+
+pub fn self_test() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let basic = test_pack("FREE100", .Some(s("0")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA & VOICE", "")
+    let checks: Vec<bool> = [
+        find_free_pack(plans_of([basic.clone()])).pack is .Some(_),
+        free_pack_score(test_pack("FREE100", .Some(Value.Num(0.0)), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")) is .Some(_),
+        find_free_pack(plans_of([test_pack("NOPRICE", .None, s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(plans_of([test_pack("BLANK", .Some(s("")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(plans_of([test_pack("PAID", .Some(s("10")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(plans_of([test_pack("WEEK", .Some(s("0")), s("7"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(plans_of([test_pack("BIG", .Some(s("0")), s("1"), "DAY", .Some("200"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(plans_of([test_pack("", .Some(s("0")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")])).pack is .None,
+        find_free_pack(obj([("bestOffers", Value.Arr([
+            test_pack("BEST100", .Some(s("0")), s("1 DAY"), "", .None, "Daily Free Data", "Best Offer", "Get 100MB free data for today"),
+        ]))])).pack is .Some(_),
+        find_free_pack(plans_of([test_pack("TEXT1000", .Some(s("0")), s("1"), "DAY", .None, "Daily Data", "DATA", "1000MB for a day")])).pack is .None,
+        find_free_pack(plans_of([test_pack("STRUCT24", .Some(s("0")),
+            obj([("duration", Value.Num(24.0)), ("unit", s("hours"))]), "", .None,
+            "Free Data", "DATA", "100MB")])).pack is .Some(_),
+        find_free_pack(plans_of([test_pack("CONFLICT", .Some(s("0")), s("1"), "DAY", .None, "Free 100MB Daily", "DATA", "50MB")])).pack is .None,
+        find_free_pack(obj([
+            ("availablePackages", Value.Arr([basic.clone()])),
+            ("bestOffers", Value.Arr([basic.clone()])),
+        ])).pack is .Some(_),
+        find_free_pack(plans_of([
+            test_pack("A100", .Some(s("0")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA & VOICE", ""),
+            test_pack("B100", .Some(s("0")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA & VOICE", ""),
+        ])).tied,
+        (normalize_msisdn("+977 980-0000000") catch { Err { .. } => "" }) == "9800000000",
+        nepal_today().len() == 10,
+    ]
+    // Subscribe body: exact fields, price stays the catalog's "0".
+    let account = Account { msisdn: "9800000000", device_id: "0123456789abcdef" }
+    let body = subscribe_body(account, basic) catch { Err { .. } => obj([]) }
+    let summary = get(body, "productSubscriptionSummaryRequest") ?? Value.Null
+    let header = get(body, "requestHeader") ?? Value.Null
+    checks.push(field_str(summary, "subscriptionCode") == "FREE100")
+    checks.push(field_str(summary, "productPrice") == "0")
+    checks.push(field_str(summary, "medium") == "APP")
+    checks.push(field_str(summary, "linkId") == "0000000000000000")
+    checks.push(to_int_like(get(summary, "termCode")) == 0)
+    checks.push(get(summary, "useCoupon") is .Some(Value.Bool(false)))
+    checks.push(field_str(header, "action") == "SUBSCRIBE")
+    checks.push(field_str(header, "appVersion") == APP_VERSION)
+    let paid = test_pack("PAID", .Some(s("10")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")
+    let paid_body = try subscribe_body(account, paid)
+    checks.push(paid_body is .Err(_))
+
+    let (fixture_passed, fixture_failed) = run_fixtures()
+    let failed_at: Vec<str> = []
+    for i in 0..checks.len() {
+        if !checks[i] { failed_at.push("$i") }
+    }
+    if failed_at.len() > 0 || fixture_failed.len() > 0 {
+        let checks_text = std.text.join(failed_at, ",")
+        let fixtures_text = std.text.join(fixture_failed, ",")
+        std.sys.Stdio.eprintln("Self-test FAILED: checks [$checks_text], fixtures [$fixtures_text]")
+        return 1
+    }
+    let total = checks.len()
+    let msg = "Self-test passed ($total checks + $fixture_passed shared fixtures, offline, no network)"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(cat(msg, "\n")))
+    0
+}
+
+test "matcher basics" {
+    let pack = test_pack("FREE100", .Some(s("0")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA & VOICE", "")
+    assert find_free_pack(plans_of([pack])).pack is .Some(_)
+    let paid = test_pack("PAID", .Some(s("10")), s("1"), "DAY", .Some("100"), "Daily Free 100MB", "DATA", "")
+    assert find_free_pack(plans_of([paid])).pack is .None
+}
+
+test "json round trip" {
+    let v = parse_json("{\"a\": [1, \"x\\u0928\", true, null], \"b\": 0.5}") catch { Err { .. } => Value.Null }
+    assert field_str(v, "missing") == ""
+    let encoded = encode(v)
+    let again = parse_json(encoded) catch { Err { .. } => Value.Null }
+    assert encode(again) == encoded
+}

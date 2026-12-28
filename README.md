@@ -3,7 +3,9 @@
 Claim Ncell's daily free Rs. 0 / 100MB data pack without opening the app.
 **Claim-only** — no balance, no pack browsing, no full-app features.
 
-Six versions, same behavior: **Rust, Go, Python × GUI and TUI**.
+Eight versions, same behavior: **Rust, Go, Python, Blood × GUI and TUI**.
+Blood is Anomaly's early pre-alpha language — that version is
+**EXPERIMENTAL** (see below); prefer Rust/Go/Python for daily use.
 
 > **Warning:** Ncell allows **one session per number**. Logging in with any
 > of these tools logs your phone app out, and logging back into the app
@@ -23,10 +25,21 @@ Six versions, same behavior: **Rust, Go, Python × GUI and TUI**.
 | Python TUI | `python/tui` | — | 8,446,920 B binary | auditable, cron |
 | Go GUI | `go/gui` | Gio (native window) | 14,529,328 B | double-click |
 | Go TUI | `go/tui` | — | 7,299,335 B | terminal/cron |
+| Blood GUI ⚠️ | `blood/gui` | pkg/ui (native, GPU) | built in CI* | trying Blood |
+| Blood TUI ⚠️ | `blood/tui` | — | 772,520 B | terminal/cron, smallest TUI |
 
 All GUIs are native windows — no browser, no local web server. Python
 binaries are PyInstaller one-file builds; Python source runs need
 Python 3.9+ (plus `python3-tk` on Linux for the GUI).
+
+⚠️ **Blood version is EXPERIMENTAL:** Blood is early pre-alpha (no
+backward compatibility before 1.0, ownership-checker gaps, unaudited
+crypto/TLS), so its HTTPS goes through the system `curl` (audited OS
+TLS) instead. Linux/macOS only (no Windows build); the Linux GUI also
+needs the wgpu-native v29 renderer in `/usr/local` at runtime
+(*so its size excludes that external library). Closing the Blood GUI
+quits — no background/tray mode; use its TUI `--watch` headless.
+See [blood/README.md](blood/README.md).
 
 ![Rust GUI](docs/screenshots/rust-gui.png)
 ![Go GUI](docs/screenshots/go-gui.png)
@@ -57,7 +70,7 @@ Download a binary from Releases, or install:
 chmod +x ncell-claim-rust-gui-linux-amd64
 ./ncell-claim-rust-gui-linux-amd64      # native window; close asks quit/background
 # or from a repo checkout:
-./scripts/install.sh rust-gui          # also: rust-tui, go-gui, go-tui, python-gui, python-tui
+./scripts/install.sh rust-gui          # also: rust-tui, go-gui, go-tui, python-gui, python-tui, blood-gui, blood-tui
 python3 python/gui/ncell_claim_gui.py  # Python GUI (needs python3-tk)
 python3 python/tui/ncell_claim_tui.py  # Python TUI
 ```
@@ -76,7 +89,7 @@ py python\gui\ncell_claim_gui.py
 
 ## macOS
 
-Download a `*-gui-darwin-arm64` binary (Rust, Go, or Python), then:
+Download a `*-gui-darwin-arm64` binary (Rust, Go, Python, or Blood ⚠️), then:
 
 ```bash
 chmod +x ncell-claim-rust-gui-darwin-arm64
@@ -112,6 +125,12 @@ cd rust && cargo test --workspace && cargo build --workspace --release
 # Python (stdlib source; PyInstaller for binaries)
 python3 -m unittest discover -s python/tests
 python3 python/build-binaries.py dist   # needs PyInstaller; per-OS build
+
+# Blood ⚠️ EXPERIMENTAL (toolchain 0.0.25; Linux GUI needs wgpu-native
+# v29 in /usr/local — see blood/README.md)
+cd blood && blood check && blood test
+blood build claim.tui.main -o ncell-claim-blood-tui
+blood build claim.gui.main -o ncell-claim-blood-gui
 ```
 
 ## Offline testing
@@ -131,14 +150,16 @@ NCELL_CLAIM_BASE_URL=http://127.0.0.1:8799 ./ncell-claim-go-tui --login
 rust/gui  rust/tui     Rust versions (shared core crate)
 go/gui    go/tui       Go versions (internal/claim core)
 python/gui python/tui  Python versions (claim_core.py)
+blood/gui  blood/tui   Blood versions ⚠️ EXPERIMENTAL (core/)
 shared/                matcher fixtures + mock Ncell API server
 scripts/               install.sh / install.ps1 / install.bat
 docs/FAQ.md            one-session logout, pack timing, SmartScreen…
 ```
 
-CI tests all three languages on push/PR (including PyInstaller binary
-self-tests). Pushing a `v*` tag builds Linux/Windows/macOS GUI+TUI
-binaries for Rust, Go, and Python, plus `SHA256SUMS`, and attaches
+CI tests all four languages on push/PR (including PyInstaller and
+Blood binary self-tests). Pushing a `v*` tag builds Linux/Windows/macOS
+GUI+TUI binaries for Rust, Go, and Python, plus Linux/macOS Blood
+binaries (⚠️ experimental, no Windows), plus `SHA256SUMS`, and attaches
 them to a GitHub Release.
 
 MIT licensed. See [SECURITY.md](SECURITY.md) and

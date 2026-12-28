@@ -1,0 +1,324 @@
+namespace claim.core
+
+// Strict free-pack matcher: exact port of python/claim_core.py
+// (explicit Rs. 0, exactly 1 day, exactly 100MB; a tie claims nothing;
+// missing/blank price never qualifies; 1000MB never matches 100MB).
+
+pub fn pack_title(pkg: Value) -> str {
+    let display = get(pkg, "displayInfo") ?? Value.Null
+    let name = field_str(display, "displayName")
+    if !name.is_empty() { return name }
+    let ncell = field_str(pkg, "ncellName")
+    if !ncell.is_empty() { return ncell }
+    "Ncell Pack"
+}
+
+fn strip_html(text: str) -> str {
+    let out = ""
+    let in_tag = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 60u8 {
+            in_tag = true
+            out.push(" ")
+        } else if c == 62u8 {
+            in_tag = false
+        } else if !in_tag && (c < 128u8 || c >= 192u8) {
+            let n = utf8_len(c)
+            let end = if i + n > text.len() { text.len() } else { i + n }
+            out.push(text[i..end].clone())
+        }
+    }
+    // Collapse whitespace runs and trim.
+    let clean = ""
+    let last_space = true
+    for i in 0..out.len() {
+        let c = out.byte(i)
+        let space = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+        if space {
+            if !last_space { clean.push(" ") }
+            last_space = true
+        } else {
+            if c < 128u8 || c >= 192u8 {
+                let n = utf8_len(c)
+                let end = if i + n > out.len() { out.len() } else { i + n }
+                clean.push(out[i..end].clone())
+            }
+            last_space = false
+        }
+    }
+    clean.trim()
+}
+
+pub fn pack_desc(pkg: Value) -> str {
+    let display = get(pkg, "displayInfo") ?? Value.Null
+    strip_html(field_str(display, "description"))
+}
+
+pub fn subscription_code(pkg: Value) -> str {
+    let tech = get(pkg, "techInfo") ?? Value.Null
+    let code = field_str(tech, "subscriptionCode")
+    if !code.is_empty() { return code }
+    field_str(pkg, "subscriptionCode")
+}
+
+// (present, raw value). Missing price must never read as Rs. 0.
+pub fn explicit_price(pkg: Value) -> (bool, Option<Value>) {
+    let offering = get(pkg, "productOfferingPrice")
+    if offering is .Some(Value.Obj(_)) {
+        let price = get(offering ?? Value.Null, "price")
+        if price is .Some(_) { return (true, price) }
+    }
+    let list = get(pkg, "productOfferingPriceList")
+    if list is .Some(Value.Arr(items)) && items.len() > 0 {
+        let price = get(items[0].clone(), "price")
+        if price is .Some(_) { return (true, price) }
+    }
+    (false, .None)
+}
+
+fn validity_ok(amount: f64, unit: str) -> bool {
+    let u = upper(unit)
+    if u == "DAY" || u == "DAYS" { return amount == 1.0 }
+    if u == "HOUR" || u == "HOURS" || u == "HR" || u == "HRS" { return amount == 24.0 }
+    false
+}
+
+pub fn upper(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            out.push(upper_char(c))
+        } else if c < 128u8 || c >= 192u8 {
+            let n = utf8_len(c)
+            let end = if i + n > text.len() { text.len() } else { i + n }
+            out.push(text[i..end].clone())
+        }
+    }
+    out
+}
+
+fn upper_char(c: u8) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let idx = (c - 97u8).to_u64()
+    letters[idx..idx + 1].clone()
+}
+
+pub fn lower(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            let letters = "abcdefghijklmnopqrstuvwxyz"
+            let idx = (c - 65u8).to_u64()
+            out.push(letters[idx..idx + 1].clone())
+        } else if c < 128u8 || c >= 192u8 {
+            let n = utf8_len(c)
+            let end = if i + n > text.len() { text.len() } else { i + n }
+            out.push(text[i..end].clone())
+        }
+    }
+    out
+}
+
+pub fn is_exactly_one_day(pkg: Value) -> bool {
+    let tech = get(pkg, "techInfo") ?? Value.Null
+    if !(tech is Value.Obj(_)) { return false }
+    let raw = get(tech, "validity")
+    if raw is .Some(Value.Obj(_)) {
+        let objv = raw ?? Value.Null
+        let dur = field_str(objv, "duration")
+        let amount = to_float(.Some(Value.Str(if dur.is_empty() { field_str(objv, "value") } else { dur })))
+        match amount {
+            .Some(n) => return validity_ok(n, field_str(objv, "unit")),
+            .None => return false
+        }
+    }
+    let value = field_str(tech, "validity")
+    let uom = field_str(tech, "validityUom")
+    let number = to_float(.Some(Value.Str(value.clone())))
+    if number is .Some(n) { return validity_ok(n, uom) }
+    // "1 DAY" style: number then unit letters.
+    let text = value.trim()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if (c >= 48u8 && c <= 57u8) || c == 46u8 { i += 1 } else { break }
+    }
+    if i == 0 { return false }
+    let amount = to_float(.Some(Value.Str(text[0..i].clone())))
+    let unit = text[i..text.len()].trim().clone()
+    // Unit must be letters only.
+    for j in 0..unit.len() {
+        let c = unit.byte(j)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !alpha { return false }
+    }
+    match amount {
+        .Some(n) => validity_ok(n, unit),
+        .None => false
+    }
+}
+
+pub fn structured_data_mb(pkg: Value) -> Option<f64> {
+    let accounts = get(pkg, "accounts")
+    if accounts is .Some(Value.Arr(items)) {
+        for account in items {
+            let kind = upper(field_str(account, "accountType"))
+            if !kind.contains("DATA") { continue }
+            let amount_text = field_str(account, "amount").replace(",", "")
+            let amount = to_float(.Some(Value.Str(amount_text)))
+            if amount is .None { continue }
+            let n = amount ?? 0.0
+            let uom = upper(field_str(account, "amountUom"))
+            if uom == "MB" || uom.is_empty() { return .Some(n) }
+            if uom == "GB" { return .Some(n * 1024.0) }
+            if uom == "KB" { return .Some(n / 1024.0) }
+            return .None
+        }
+    }
+    .None
+}
+
+// Every explicit MB amount in text (e.g. "100MB", "1000 MB", "50.5MB").
+fn mb_amounts(text: str) -> Vec<f64> {
+    let amounts: Vec<f64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let prev_ok = i == 0 || {
+            let p = text.byte(i - 1)
+            !(p >= 48u8 && p <= 57u8)
+        }
+        if digit && prev_ok {
+            let start = i
+            while i < text.len() {
+                let d = text.byte(i)
+                if (d >= 48u8 && d <= 57u8) || d == 46u8 { i += 1 } else { break }
+            }
+            let num_end = i
+            let j = i
+            while j < text.len() && (text.byte(j) == 32u8 || text.byte(j) == 9u8) { j += 1 }
+            if j + 1 < text.len() {
+                let m = text.byte(j)
+                let b = text.byte(j + 1)
+                let is_mb = (m == 77u8 || m == 109u8) && (b == 66u8 || b == 98u8)
+                let after_ok = j + 2 >= text.len() || {
+                    let a = text.byte(j + 2)
+                    !((a >= 65u8 && a <= 90u8) || (a >= 97u8 && a <= 122u8) || (a >= 48u8 && a <= 57u8) || a == 95u8)
+                }
+                if is_mb && after_ok {
+                    let n = to_float(.Some(Value.Str(text[start..num_end].clone())))
+                    if n is .Some(v) { amounts.push(v) }
+                    i = j + 2
+                    continue
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    amounts
+}
+
+pub fn free_pack_score(pkg: Value) -> Option<i64> {
+    let (present, price_raw) = explicit_price(pkg)
+    if !present { return .None }
+    if price_raw is .Some(Value.Null) { return .None }
+    let price = to_float(price_raw)
+    if price is .None { return .None }
+    if (price ?? 1.0) != 0.0 { return .None }
+    if subscription_code(pkg).is_empty() || pack_title(pkg) == "Ncell Pack" { return .None }
+    if !is_exactly_one_day(pkg) { return .None }
+    let score: i64 = 0
+    let data_mb = structured_data_mb(pkg)
+    if data_mb is .Some(n) {
+        if n != 100.0 { return .None }
+        score += 4
+    } else {
+        // Text fallback: every explicit MB amount in title+description
+        // must be exactly 100 (conflicting amounts reject the pack).
+        let title_text = pack_title(pkg)
+        let desc_text = pack_desc(pkg)
+        let text = "$title_text\n$desc_text"
+        let amounts = mb_amounts(text)
+        if amounts.len() == 0 { return .None }
+        for a in amounts {
+            if a != 100.0 { return .None }
+        }
+        score += 2
+    }
+    let category = field_str(pkg, "categoryName")
+    if upper(category).contains("DATA") || lower(category) == "best offer" { score += 1 }
+    if upper(category) == "VOICE" || upper(category) == "SMS" { return .None }
+    let title = lower(pack_title(pkg))
+    if title.contains("free") || title.contains("daily") { score += 1 }
+    if to_int_like(get(pkg, "dailyLimit")) == 1 { score += 1 }
+    .Some(score)
+}
+
+pub struct Match { pack: Option<Value>, score: i64, tied: bool }
+
+// plans: catalog object with availablePackages and/or bestOffers lists.
+// A tie returns pack=None, tied=true (claim nothing).
+pub fn find_free_pack(plans: Value) -> Match {
+    let codes: Vec<str> = []
+    let packs: Vec<Value> = []
+    let scores: Vec<i64> = []
+    for key in ["availablePackages", "bestOffers"] {
+        let entries = get(plans, key)
+        if entries is .Some(Value.Arr(items)) {
+            for pkg in items {
+                if !(pkg is Value.Obj(_)) { continue }
+                let score = free_pack_score(pkg.clone())
+                if score is .None { continue }
+                let sc = score ?? 0
+                let code = subscription_code(pkg.clone())
+                let found: i64 = -1
+                for i in 0..codes.len() {
+                    if codes[i] == code { found = i.to_i64() }
+                }
+                if found < 0 {
+                    codes.push(code)
+                    packs.push(pkg.clone())
+                    scores.push(sc)
+                } else if sc > scores[found.to_u64()] {
+                    packs[found.to_u64()] = pkg.clone()
+                    scores[found.to_u64()] = sc
+                }
+            }
+        }
+    }
+    if packs.len() == 0 { return Match { pack: .None, score: 0, tied: false } }
+    let best: u64 = 0
+    for i in 1..packs.len() {
+        if scores[i] > scores[best] { best = i }
+    }
+    let tied = false
+    for i in 0..packs.len() {
+        if i != best && scores[i] == scores[best] { tied = true }
+    }
+    if tied { return Match { pack: .None, score: scores[best], tied: true } }
+    Match { pack: .Some(packs[best].clone()), score: scores[best], tied: false }
+}
+
+pub fn describe_pack(pkg: Value, score: i64) -> str {
+    let tech = get(pkg, "techInfo") ?? Value.Null
+    let raw = get(tech, "validity")
+    let validity = if raw is .Some(Value.Obj(_)) {
+        let objv = raw ?? Value.Null
+        let dur = field_str(objv, "duration")
+        let amount = if dur.is_empty() { field_str(objv, "value") } else { dur }
+        { let unit = field_str(objv, "unit"); "$amount $unit".trim() }
+    } else {
+        { let v = field_str(tech, "validity"); let u = field_str(tech, "validityUom"); "$v $u".trim() }
+    }
+    let (_, price_raw) = explicit_price(pkg)
+    let price = str_field(price_raw)
+    let title = pack_title(pkg)
+    let code = subscription_code(pkg)
+    let category = field_str(pkg, "categoryName")
+    "'$title' code=$code price=$price validity='$validity' category='$category' score=$score"
+}
